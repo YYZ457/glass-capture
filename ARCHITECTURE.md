@@ -137,7 +137,9 @@ apps ─▶ stream ─▶ processing
 | `fpga/sg_pl/` | Vivado 2022.1 工程脚本：ZCU102 PS + `sg_detect`（HP0 128 位、HPM0_FPD 控制）+ ID 寄存器 + 0x8002_0000 占位中断控制器；输出 `.bit.bin` 给 fpga_manager | ✅ 100 MHz 时序余量 3.96 ns；LUT 2.9 %、BRAM 3.5 %；2026-12-11 实板在线加载 |
 | `board/apps/sg_pl_main.c` | `sg3000-pl`：`load` / `status` / `selftest`（PL 对 ARM 逐字比对）/ `detect`（整图颗粒表）/ `calib`（板上标定）/ `replay`（文件按 2000 行一块走实时处理器，测每块耗时）| ✅ 2026-12-11 实板全部跑通 |
 | `docs/论文素材/` | 论文用的事实数据（不含自拍图像）| — |
-| `verify/V1-V4` | 测试图案、行完整性、暗场、真值比对 | 🟡 已写，合成图测过；V1 渐变公式待手册确认 |
+| `verify/V1-V4` | 测试图案、行完整性、暗场、真值比对（V4 可用 `--roi` 只数颗粒区的误报，并按尺寸列检出率）| 🟡 已写，合成图测过；V1 渐变公式待手册确认 |
+| `verify/plate_register.py` | 标定板配准：板上 mm 真值 → 图上像素真值（给 V4），并报像素尺寸、畸变、旋转、翻面、速度是否匹配 | 🟡 模拟扫描图测过（畸变、旋转、速度 ±5%、翻面掉头，颗粒最大误差 0.16 像素）；待真板 |
+| `tools/calib_target.py`、`docs/design/calib_target/` | 标定玻璃板 GC-CAL-01 版图生成（GDS / DXF / 真值）和设计说明 | 🟡 待厂家报价 |
 | `board/tests/` | 假卡测试、单元测试（`make -C board test`，x86 和 ARM64 模拟器都过）| 🟡 |
 | `tools/make_sd_bundle.py` | 交叉编译 → `dist/glass-capture/`（拷到 SD 卡）| 🟡 |
 | `dist/glass-capture/` | 编译好的 ARM64 板上程序 + SHA256SUMS | ✅ 已上板校验并运行 |

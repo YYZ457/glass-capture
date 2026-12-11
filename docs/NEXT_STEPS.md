@@ -84,6 +84,7 @@
    - 标定实际 `µm/pixel` 与传送带速度/行频匹配；
    - 按 `docs/design/detection_plan.md` 第 2.4 节做明场透射 vs 低角度暗场对比噪声比（CNR）实验，锁定最终打光方案；
    - 补齐 `detection_plan.md` 第 10 节剩余硬件台账（镜头型号/光圈、现有光源、颗粒材质、漏检/误报指标）。
+   - 不透光颗粒的验收用标定板 GC-CAL-01（`docs/design/calib_target/`，待询价）：扫描图先过 `verify/plate_register.py` 把板上真值换成像素坐标，再交给 `verify/V4`；宣称"检出率 ≥ 99%"需要 ≥ 300 个真值颗粒。
 
 ---
 
