@@ -146,10 +146,10 @@ def test_cli_and_v4_roi(tmp_path):
     with open(pgm, "wb") as f:
         f.write(f"P5\n{img.shape[1]} {img.shape[0]}\n255\n".encode())
         f.write(img.tobytes())
-    r = subprocess.run([sys.executable, "-I", str(REPO / "verify/plate_register.py"), str(pgm),
+    r = subprocess.run([sys.executable, "-I", "-X", "utf8", str(REPO / "verify/plate_register.py"), str(pgm),
                         "--out", str(tmp_path / "t.csv"), "--roi", str(tmp_path / "roi.json"),
                         "--report", str(tmp_path / "rep.json"), "--pixel-um", str(PX_UM)],
-                       capture_output=True, text=True, check=True)
+                       capture_output=True, text=True, encoding="utf-8", check=True)
     assert "方向：铬面朝上" in r.stdout and "颗粒行定位：both 32" in r.stdout
     # 假候选：所有 ≥ 15 µm 的真颗粒 + 每个点阵点（区外，不该算误报）
     import csv
@@ -162,9 +162,9 @@ def test_cli_and_v4_roi(tmp_path):
             u, v = scan.map(t["x"], t["y"])
             cands.append(dict(cx=float(u), cy=float(v)))
     (tmp_path / "c.json").write_text(json.dumps({"candidates": cands}))
-    r = subprocess.run([sys.executable, "-I", str(REPO / "verify/V4_truth_match.py"), str(tmp_path / "c.json"),
+    r = subprocess.run([sys.executable, "-I", "-X", "utf8", str(REPO / "verify/V4_truth_match.py"), str(tmp_path / "c.json"),
                         str(tmp_path / "t.csv"), "--roi", str(tmp_path / "roi.json")],
-                       capture_output=True, text=True, check=True)
+                       capture_output=True, text=True, encoding="utf-8", check=True)
     assert "false alarms 0" in r.stdout
     assert "15 um  304/304" in r.stdout and "10 um  0/304" in r.stdout
 
