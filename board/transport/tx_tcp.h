@@ -26,6 +26,11 @@ int tx_tcp_send_frame(struct tx_tcp *t, const struct sg_capture_frame *f, uint32
 /* truncated 非 0：板上候选比发出去的多（检测器截断了），电脑端会看到这个标志。 */
 int tx_tcp_send_candidates(struct tx_tcp *t, uint32_t block_id, const struct sg_candidate *c,
                            uint32_t count, int truncated, uint32_t timeout_ms);
+/* 同上，flags 原样发（bit0 截断、bit1 有符号行、bit2 玻璃范围）；glass 非 NULL 时置 bit2 并在候选后追加
+ * 100 字节玻璃范围（逐字段小端 i32/u32，布局见 I6_board_host.md）。glass 为 NULL 时清掉 bit2。 */
+struct sg_glass_block;
+int tx_tcp_send_candidates_ex(struct tx_tcp *t, uint32_t block_id, const struct sg_candidate *c, uint32_t count,
+                              uint32_t flags, const struct sg_glass_block *glass, uint32_t timeout_ms);
 int tx_tcp_send_status(struct tx_tcp *t, uint32_t block_id, const char *json, uint32_t timeout_ms);
 
 /* 解析 "192.168.1.10" 或 "192.168.1.10:8770"。ip 至少 16 字节。 */

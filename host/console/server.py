@@ -14,7 +14,9 @@ from urllib.parse import parse_qs, urlparse
 from transport import Console
 from defects import DefectService
 from offline_frames import FrameService, MAX_UPLOAD
-from transport import CAPTURES
+from transport import CAPTURES, SCAN_DIR
+import scan as scanlib
+import calib as caliblib
 
 ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / 'console' / 'web'
@@ -53,6 +55,8 @@ FILES = {
 }
 
 
+CONSOLE_VERSION = '1.2'   # launch.py 用它判断已启动的是不是同一版服务，两处必须一致
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -89,7 +93,7 @@ class Handler(BaseHTTPRequestHandler):
         query = parse_qs(parsed.query)
         try:
             if parsed.path == '/api/bootstrap':
-                self.send(200, dict(token=TOKEN, root=str(ROOT), version='1.1', bundle=str(ROOT.parent), files=[dict(id=k, path=v[0], line=v[1], title=v[2], guide=v[3]) for k, v in FILES.items()]))
+                self.send(200, dict(token=TOKEN, root=str(ROOT), version=CONSOLE_VERSION, bundle=str(ROOT.parent), files=[dict(id=k, path=v[0], line=v[1], title=v[2], guide=v[3]) for k, v in FILES.items()]))
             elif parsed.path == '/api/frames/state':
                 self.send(200, self.server.frames.state())
             elif parsed.path == '/api/frames/results':
@@ -106,6 +110,28 @@ class Handler(BaseHTTPRequestHandler):
             elif parsed.path == '/api/defects/image':
                 options={name:int(query[name][0]) for name in ('x','y','width','height') if name in query}
                 self.send(200, self.server.defects.image(query.get('id',[''])[0],query.get('kind',['corrected'])[0],**options), 'image/png')
+            elif parsed.path == '/api/net_live/meta':
+                self.send(200, self.server.console.net_live_meta())
+            elif parsed.path == '/api/net_live/image':
+                kind = query.get('kind', ['overview'])[0]
+                self.send(200, self.server.console.net_live_image(kind, int(query.get('x0', ['0'])[0]),
+                                                                  int(query.get('width', ['1024'])[0])), 'image/png')
+            elif parsed.path == '/api/scans':
+                active = caliblib.load_active(SCAN_DIR)
+                if active:
+                    active = {k: v for k, v in active.items() if k not in ('lattice', 'row_profile')}
+                self.send(200, dict(dir=str(SCAN_DIR), scans=scanlib.list_scans(SCAN_DIR), detect=self.server.detector.snapshot(),
+                                    calib=self.server.calibrator.snapshot(), calib_active=active))
+            elif parsed.path == '/api/scan/calib':
+                self.send(200, caliblib.result(SCAN_DIR, scanlib.check_name(query.get('name', [''])[0])) or {'none': True})
+            elif parsed.path == '/api/scan/overview':
+                self.send(200, scanlib.overview_png(SCAN_DIR, query.get('name', [''])[0], query.get('kind', ['mean'])[0]), 'image/png')
+            elif parsed.path == '/api/scan/roi':
+                png = scanlib.roi(SCAN_DIR, query.get('name', [''])[0], *(int(query.get(k, ['0'])[0]) for k in ('x0', 'y0')),
+                                  *(int(query.get(k, ['1024'])[0]) for k in ('w', 'h')))[0]
+                self.send(200, png, 'image/png')
+            elif parsed.path == '/api/scan/candidates':
+                self.send(200, scanlib.candidates(SCAN_DIR, query.get('name', [''])[0]) or {'count': None})
             elif parsed.path == '/api/ports':
                 self.send(200, self.server.console.ports())
             elif parsed.path == '/api/state':
@@ -129,7 +155,10 @@ class Handler(BaseHTTPRequestHandler):
                     if pgm_file.is_file():
                         from PIL import Image
                         import io
-                        img = Image.open(str(pgm_file))
+                        try:
+                            img = Image.open(str(pgm_file))
+                        except Image.DecompressionBombError:
+                            raise ValueError('这张图太大（长图），不生成整图预览；请用「图像 → 打开 PGM…」分块查看。')
                         if img.mode != 'L':
                             img = img.convert('L')
                         img.save(preview_file, format='PNG')
@@ -145,7 +174,7 @@ class Handler(BaseHTTPRequestHandler):
                 for p in sorted(captures_dir.glob('*.pgm'), key=lambda x: x.stat().st_mtime, reverse=True):
                     items.append(dict(name=p.name, size=p.stat().st_size, time=datetime.fromtimestamp(p.stat().st_mtime).isoformat(timespec='seconds')))
                 self.send(200, dict(files=items))
-            elif parsed.path in {'/', '/index.html', '/app.js', '/defects.js', '/style.css'}:
+            elif parsed.path in {'/', '/index.html', '/app.js', '/defects.js', '/scan.js', '/style.css'}:
                 path = WEB / ('index.html' if parsed.path == '/' else parsed.path[1:])
                 kind = {'.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css'}[path.suffix]
                 self.send(200, path.read_bytes(), kind + '; charset=utf-8')
@@ -205,6 +234,19 @@ class Handler(BaseHTTPRequestHandler):
                 c.stop_live()
             elif self.path == '/api/live_clear':
                 c.clear_live_history()
+            elif self.path == '/api/net_live_save':
+                self.send(200, {'ok': True, 'path': c.net_live_save()})
+                return
+            elif self.path == '/api/scan/detect':
+                self.server.detector.start(str(data.get('name', '')), **{k: data[k] for k in ('threshold', 'min_area', 'max_area') if k in data})
+            elif self.path == '/api/scan/detect_stop':
+                self.server.detector.stop()
+            elif self.path == '/api/scan/calibrate':
+                self.server.calibrator.start(str(data.get('name', '')))
+            elif self.path == '/api/scan/calib_stop':
+                self.server.calibrator.stop()
+            elif self.path == '/api/scan/calib_use':
+                caliblib.set_active(SCAN_DIR, scanlib.check_name(str(data.get('name', ''))))
             elif self.path == '/api/action':
                 c.start(data.get('action'), data.get('options'))
             elif self.path == '/api/shutdown':
@@ -229,6 +271,9 @@ def make_server(port=8767, console=None, defects=None, frames=None):
     server.defects = defects or DefectService(ROOT.parent, ROOT / 'runtime' / 'defects')
     server.frames = frames or FrameService(ROOT.parent)
     server.offline_lock = threading.Lock()
+    server.detector = scanlib.Detector(SCAN_DIR)
+    server.calibrator = caliblib.Calibrator(SCAN_DIR, scanlib.read_header, scanlib.check_name,
+                                            lambda name: scanlib.read_meta(SCAN_DIR, name))
     return server
 
 
@@ -236,7 +281,13 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--port', type=int, default=8767)
     parser.add_argument('--open', action='store_true')
+    parser.add_argument('--net-port', type=int, default=0,
+                        help='网口接收端口（默认 8770）；同一台电脑开第二个中控台时换一个，免得和第一个冲突')
     args = parser.parse_args()
+    if args.net_port:
+        import transport
+        transport.NET_PORT = args.net_port
+        transport.UPDATE_PORT = args.net_port + 1
     try:
         server = make_server(args.port)
     except OSError as exc:

@@ -14,15 +14,16 @@ OUT     = out
 CAPTURE    = capture/sg_session.c capture/sg_mailbox.c capture/sg_preflight.c \
              capture/sg_block.c capture/sg_acq.c capture/sg_io_linux.c capture/sg_cardxml.c
 PROCESSING = processing/sg_view.c processing/sg_stats.c processing/sg_candidates.c processing/sg_pgmcheck.c \
-             processing/sg_screen.c
-STREAM     = stream/sg_pipeline.c stream/sg_linecheck.c
+             processing/sg_screen.c processing/sg_linedet.c processing/sg_fpga.c \
+             processing/sg_particles.c processing/sg_calib.c processing/sg_plproc.c processing/sg_glass.c
+STREAM    = stream/sg_pipeline.c stream/sg_linecheck.c
 CAMERA     = camera_ctrl/cam_serial.c camera_ctrl/cam_config.c camera_ctrl/cam_xml.c camera_ctrl/cam_set.c
 TRANSPORT  = transport/tx_jsonl.c transport/tx_tcp.c
 COMMON     = apps/pgm_write.c apps/sg_bench.c
 
 LIB = $(CAPTURE) $(PROCESSING) $(STREAM) $(CAMERA) $(TRANSPORT) $(COMMON)
 
-all: $(OUT)/sg_status $(OUT)/sg3000-capture $(OUT)/sg3000-stream
+all: $(OUT)/sg_status $(OUT)/sg3000-capture $(OUT)/sg3000-stream $(OUT)/sg3000-pl
 
 $(OUT)/sg_status: apps/sg_status.c $(LIB) | $(OUT)
 	$(CC) $(CFLAGS) $(INC) -static $^ -lm -o $@
@@ -30,6 +31,8 @@ $(OUT)/sg3000-capture: apps/sg_capture_main.c $(LIB) | $(OUT)
 	$(CC) $(CFLAGS) $(INC) -static $^ -lm -o $@
 $(OUT)/sg3000-stream: apps/sg_stream_main.c $(LIB) | $(OUT)
 	$(CC) $(CFLAGS) $(INC) -static -pthread $^ -lm -o $@
+$(OUT)/sg3000-pl: apps/sg_pl_main.c $(LIB) | $(OUT)
+	$(CC) $(CFLAGS) $(INC) -static $^ -lm -o $@
 $(OUT):
 	mkdir -p $@
 

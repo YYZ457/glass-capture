@@ -27,6 +27,7 @@ struct sg_pipeline_stats {
     uint64_t queue_full_events, started_ns, finished_ns;
     unsigned queue_peak;
     int source_error, processing_error, output_error, stop_error, cancelled;
+    int limit_reached;   /* 因 max_bytes 停止（内存 / 文件上限录满），不是错误但必须告诉用户 */
 };
 struct sg_result_sink {
     void *context;

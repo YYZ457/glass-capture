@@ -87,6 +87,10 @@ struct sg_pgm_profile {
 /* bins 在 8..SG_PROFILE_MAX_BINS 且不超过 width；width >= 128。参数不对 -EINVAL，内存不够 -ENOMEM。 */
 int sg_pgm_profile(const uint8_t *img, uint32_t width, uint32_t height, uint32_t bins, struct sg_pgm_profile *out);
 
+/* 实时对焦单遍快算：只取末尾 window_rows 行（0 = 全部），一遍扫完亮度统计、位掩码、线轮廓与对焦指标（跳过测试图渐变校验）。 */
+int sg_pgm_focus_window(const uint8_t *img, uint32_t width, uint32_t height, uint32_t window_rows,
+                        uint32_t bins, struct sg_pgm_check *stats, struct sg_pgm_profile *out);
+
 /* 公式名（打印用）。 */
 const char *sg_ramp_name(int which);
 

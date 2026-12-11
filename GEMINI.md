@@ -9,7 +9,9 @@
 1. `docs/OVERVIEW.md` —— 哪些是黑箱、哪些还在攻关
 2. `ARCHITECTURE.md` —— 每个文件的职责和状态（✅ 实机证明 / 🟡 写了没上板 / ⬜ 空 / ❓ 缺资料）
 3. `docs/BRINGUP.md` —— 上板操作步骤
-4. `docs/decisions/` —— 已做的决定，不要推翻：D001 FPGA 不进数据通路；D002 原图出不了板子，只发候选；D003 不给二进制打补丁
+4. `docs/design/detection_plan.md` —— 检测方案与里程碑
+5. `docs/references/READING_GUIDE.md` —— 本地整理好的 KLA / 日立 / Lasertec 专利与论文导读
+6. `docs/decisions/` —— 已做的决定，不要推翻：D001 FPGA 不进数据通路；D002 原图出不了板子，只发候选；D003 不给二进制打补丁
 
 ## 硬规则
 

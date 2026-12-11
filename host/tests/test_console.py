@@ -63,7 +63,22 @@ class FakeSerial:
             elif wire.count('version') and ('capture version' in wire or 'stream --version' in wire):
                 body = 'sg3000-capture 1.0 ABI 1\n' if 'capture version' in wire else 'sg3000-stream 0.2 ABI 1\n'
             elif 'stream --help' in wire:
-                body = 'sg3000-stream 0.2\n' if self.mode == 'old-stream' else 'sg3000-stream 0.2\n--save-pgm PATH --max-bytes 0\n'
+                body = 'sg3000-stream 0.2\n' if self.mode == 'old-stream' else 'sg3000-stream 0.2\n--save-pgm PATH --max-bytes 0\n--focus-rows 200 --profile-bins 128\n'
+            elif 'card-set CameraHeight 200' in wire:
+                body = 'CardSet CameraHeight 0x1020300c: 2000 -> 200, readback 200\n'
+            elif 'card-set CameraHeight 2000' in wire:
+                body = 'CardSet CameraHeight 0x1020300c: 200 -> 2000, readback 2000\n'
+            elif '--processor focus' in wire:
+                m = re.search(r'--save-last (\S+)', wire)
+                path = m.group(1) if m else '/tmp/sg3000-console/live-last.pgm'
+                pm = 'a0' * 128
+                plo = '80' * 128
+                phi = 'c0' * 128
+                f1 = f'SGFOCUS {{"w":16384,"h":200,"rows":200,"seq":1,"min":10,"max":240,"mean":160.50,"p1":16,"p50":160,"p99":230,"sat":0,"or":255,"sharp":41.25,"contrast":180.0,"edge":[8192,1.85,172.0],"seg":[40.0,41.0,42.0,43.0,42.0,41.0,40.0,39.0],"bins":128,"pm":"{pm}","plo":"{plo}","phi":"{phi}"}}'
+                f2 = f'SGFOCUS {{"w":16384,"h":200,"rows":200,"seq":2,"min":10,"max":240,"mean":161.00,"p1":16,"p50":161,"p99":230,"sat":0,"or":255,"sharp":43.50,"contrast":180.0,"edge":[8192,1.65,173.0],"seg":[41.0,42.0,43.0,44.0,43.0,42.0,41.0,40.0],"bins":128,"pm":"{pm}","plo":"{plo}","phi":"{phi}"}}'
+                saved = f'SAVED_LAST width=16384 height=200 bytes=3276800 path={path}'
+                ended = 'SGJSON {"schema":1,"event":"ended","source":"hardware","processor":"focus","error":0,"source_error":0,"processing_error":0,"output_error":0,"stop_error":0,"cancelled":false,"received":"2","processed":"2","bytes":"6553600","id_discontinuities":"0","queue_full_events":"0","queue_peak":1,"elapsed_ms":"400"}'
+                body = f'{f1}\n{f2}\n{saved}\n{ended}\n'
             elif 'MEM_AVAIL=' in wire:
                 if self.mode == 'low-tmp':
                     body = 'TMP_DF=102400\nMEM_AVAIL=3800000\n'
@@ -281,16 +296,14 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(self.c.last_frame['sd_name'], 'frame-test.pgm')
         self.assertEqual(self.c.last_frame['size_bytes'], 32768018)
 
-    def test_short_record_validates_copies_verifies_and_unmounts(self):
+    def test_streaming_live_focus_sets_height_parses_sgfocus_and_restores_height(self):
         self.connect(); self.job('probe')
-        count = len(self.c.port.commands)
-        for bad in [{'seconds': 0}, {'seconds': 61}, {'seconds': True}, {'storage': 'usb'}]:
-            with self.assertRaises(ValueError):
-                self.c.start('short_record', bad)
-        self.assertEqual(len(self.c.port.commands), count)
+        for bad in ['SGFOCUS {bad}', 'SGFOCUS {"w":16384,"h":200,"bins":128,"pm":"00","plo":"00","phi":"00"}']:
+            self.c.accept_live_line(bad)
+        self.assertEqual(self.c.live, {})
 
-        def run_short(opts):
-            self.c.start('short_record', opts)
+        def run_live(opts):
+            self.c.start('live', opts)
             deadline = time.monotonic() + 4
             while self.c.busy and time.monotonic() < deadline:
                 time.sleep(.01)
@@ -298,48 +311,26 @@ class ConsoleTests(unittest.TestCase):
             return self.c.job
 
         self.c.port.mode = 'old-stream'
-        self.assertEqual(run_short({'seconds': 10, 'storage': 'ram_sd'})['status'], 'error')
-
-        self.c.port.mode = 'low-tmp'
-        self.assertEqual(run_short({'seconds': 20, 'storage': 'ram_sd'})['status'], 'error')
-
-        self.c.port.mode = 'bad-continuity'
-        self.c.port.commands.clear()
-        self.assertEqual(run_short({'seconds': 20, 'storage': 'ram_sd'})['status'], 'error')
-        self.assertNotIn('mount -t vfat /dev/mmcblk0p1', '\n'.join(self.c.port.commands))
-
-        self.c.port.mode = 'initramfs'
-        self.c.port.commands.clear()
-        self.assertEqual(run_short({'seconds': 20, 'storage': 'ram_sd'})['status'], 'success')
+        self.assertEqual(run_live({'count': 2})['status'], 'error')
 
         self.c.port.mode = 'ok'
         self.c.port.commands.clear()
-        self.assertEqual(run_short({'seconds': 20, 'storage': 'ram_sd'})['status'], 'success')
+        job = run_live({'count': 2})
+        self.assertEqual(job['status'], 'success')
         cmds = '\n'.join(self.c.port.commands)
-        self.assertIn('--block-policy strict', cmds)
-        self.assertIn('--save-pgm /tmp/sg3000-console/short-', cmds)
-        self.assertIn('SAVED_SD_BYTES=', cmds)
-        self.assertIn('sync; umount /mnt/sg3000-console', cmds)
-        self.assertEqual(self.c.last_frame['width'], 16384)
-        self.assertEqual(self.c.last_frame['height'], 10000)
-        self.assertEqual(self.c.last_frame['location'], 'sd-card')
-        self.assertTrue(self.c.last_frame['sd_saved'])
-
-        self.c.port.mode = 'bad-continuity'
-        self.c.port.commands.clear()
-        self.assertEqual(run_short({'seconds': 10, 'storage': 'direct_sd'})['status'], 'error')
-        self.assertIn('sync; umount /mnt/sg3000-console', '\n'.join(self.c.port.commands))
-
-        self.c.port.mode = 'initramfs'
-        self.c.port.commands.clear()
-        self.assertEqual(run_short({'seconds': 20, 'storage': 'ram_sd'})['status'], 'success')
-
-        self.c.port.mode = 'ok'
-        self.c.port.commands.clear()
-        self.assertEqual(run_short({'seconds': 10, 'storage': 'direct_sd'})['status'], 'success')
-        cmds_dir = '\n'.join(self.c.port.commands)
-        self.assertIn('--save-pgm /mnt/sg3000-console/short-', cmds_dir)
-        self.assertIn('sync; umount /mnt/sg3000-console', cmds_dir)
+        self.assertIn('card-set CameraHeight 200', cmds)
+        self.assertIn('--processor focus', cmds)
+        self.assertIn('--focus-rows 200 --profile-bins 128 --emit-ms 200', cmds)
+        self.assertIn('card-set CameraHeight 2000', cmds)
+        self.assertNotIn('pgm-stats', cmds)
+        self.assertEqual(self.c.live['count'], 2)
+        self.assertEqual(self.c.live['height'], 200)
+        self.assertEqual(self.c.live['profile']['bins'], 128)
+        self.assertEqual(self.c.live['profile']['mean'][0], 160)
+        self.assertAlmostEqual(self.c.live['focus']['edge']['width_px'], 1.65)
+        self.assertEqual(self.c.live['bits']['seen'], 255)
+        self.assertEqual(self.c.last_frame['height'], 200)
+        self.assertEqual(self.c.last_frame['size_bytes'], 3276800)
 
 
 class HTTPTests(unittest.TestCase):
@@ -360,8 +351,16 @@ class HTTPTests(unittest.TestCase):
             html = r.read().decode()
             self.assertIn('采集中控台', html)
             self.assertIn('id="save-sd"', html)
-            self.assertIn('id="start-short"', html)
+            self.assertIn('id="scan-start"', html)
             self.assertIn("frame-ancestors 'none'", r.headers['Content-Security-Policy'])
+        with urllib.request.urlopen(self.url + '/scan.js') as r:
+            self.assertIn('scanUpdate', r.read().decode())
+        with urllib.request.urlopen(self.url + '/api/scans') as r:
+            self.assertIn('scans', json.load(r))
+        for bad in ('../../secrets', 'glass-1'):
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                urllib.request.urlopen(self.url + '/api/scan/roi?name=' + bad)
+            self.assertEqual(caught.exception.code, 400)
         for key, (path, *_) in server.FILES.items():
             self.assertTrue((ROOT.parent/path).is_file(), path)
             with urllib.request.urlopen(self.url+'/api/source?id='+key) as r:

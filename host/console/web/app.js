@@ -1,5 +1,5 @@
 'use strict';
-/* GlassCapture 中控台前端（1.1）。
+/* GlassCapture 中控台前端（1.2）。
  * 每 700 毫秒问一次 /api/state，update(s) 按状态刷新界面；控件只负责发请求。
  * 不含硬件逻辑：允许做什么、参数范围，后端（transport.py）和板上程序都会再检查一遍。 */
 const $ = id => document.getElementById(id);
@@ -48,6 +48,7 @@ function showPane(id) {
   document.querySelectorAll('.pane').forEach(p => p.classList.toggle('active', p.id === id));
   document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.pane === id));
   if (id === 'profile-pane') requestAnimationFrame(drawProfile);
+  if (id === 'net-pane') { requestAnimationFrame(drawNet); netRefresh(true); }
 }
 const POPS = {'device-pop': 'device-btn', 'cam-menu': 'cam-more'};
 function closePops(except) { for (const [pop, trigger] of Object.entries(POPS)) if (pop !== except) { $(pop).hidden = true; $(trigger).setAttribute('aria-expanded', 'false'); } }
@@ -235,10 +236,9 @@ async function runInit() {
     }
     if (!latest.identity_ok) await runJob('probe');
     if (!latest.checks?.prepared) await runJob('prepare');
-    if (!latest.checks?.preflight?.passed) {
-      await runJob('status', undefined, true);
-      if (!latest.checks?.preflight?.passed) await runJob('camera_preset');
-    }
+    // 单线模式每次都切：板子重启后采集卡宽度会回到默认 4096，但体检照样通过（体检不查宽度），不能拿体检结果当跳过条件
+    await runJob('status', undefined, true);
+    await runJob('camera_preset');
     await runJob('camera_get');
     toast('设备已就绪'); closePops();
   } catch (e) { if (!e.shown) toast(e.message, true); }
@@ -301,10 +301,10 @@ function buildFlow(s) {
      text: '镜头、光源、行频、曝光都定下来以后再做。右侧「平场校正」：盖上镜头盖 → 暗场校正；拿掉镜头盖、光源均匀照满、不放玻璃 → 亮场校正；最后打开「启用」。结果不保存，断电后要重做。',
      actions: [['① 选用户组 1（出厂组不能校正）', () => setCam('FFCUserSetSelector', 1), ready && ffcSet === 0, ffcSet === 0, ffcSet > 0],
                ['② 打开平场校正面板', () => reveal('ffc'), true, ffcSet > 0 && !ffcOn]]},
-    {id: 'run', title: '连续运行', done: rate !== null && rate >= 240 && Number(ended.id_discontinuities) === 0,
+    {id: 'run', title: '吞吐测试', done: rate !== null && rate >= 240 && Number(ended.id_discontinuities) === 0,
      status: rate !== null ? `${rate.toFixed(0)} MB/s` : '未运行',
-     text: '15 kHz × 16384 需要 246 MB/s 不丢块。先把驱动切到快速 DMA，再到「连续运行」开始 30 秒，看吞吐、块号是否连续、有没有队列满。',
-     actions: [['① 切到快速 DMA…', () => openSettings('sec-driver'), true, !fast, fast], ['② 去「连续运行」', () => showView('run'), true, fast]]},
+     text: '15 kHz × 16384 需要 246 MB/s 不丢块。先把驱动切到快速 DMA，再到「整片扫描 → 吞吐测试」开始 30 秒，看吞吐、块号是否连续、有没有队列满。',
+     actions: [['① 切到快速 DMA…', () => openSettings('sec-driver'), true, !fast, fast], ['② 去「吞吐测试」', () => { showView('run'); window.scanShowPane?.('tput-pane'); }, true, fast]]},
   ];
 }
 function updateFlow(s) {
@@ -437,14 +437,110 @@ function updateAcquire(s, ready) {
   $('stage-empty-title').textContent = !s.connected ? '未连接设备' : '设备未初始化';
   $('stage-empty-text').textContent = !s.connected ? '选择串口连接后，一键初始化即可采图' : '完成初始化后即可采图';
   $('stage-connect').textContent = !s.connected ? '连接设备' : '初始化';
-  if (liveShown !== live.at) { liveShown = live.at; drawAll(); }
+  const liveKey = `${live.at || ''}#${live.count || 0}`;
+  if (liveShown !== liveKey) { liveShown = liveKey; drawAll(); }
 }
+
+/* ---------- 网口实时图：板子每隔几块发一块原图，电脑只放内存（transport.py net_live_*） ----------
+ * 整行 16384 px 在屏幕上只有约 1000 px，一个屏幕像素 ≈ 16 个相机像素，12.5 µm 线对（约 2.5 px 一个周期）必然被平均掉。
+ * 所以这里分两层：上面整行缩略图只用来找位置；中间取一个窄窗口按原始像素放大（最近邻，不插值，不会造出假细节）；
+ * 下面对这个窗口逐列求平均画轮廓，线对是否分得开、对比度多少，直接看这条曲线。 */
+const netView = {x0: null, zoom: 512, shown: -1, meta: {}, ov: null, roi: null, roiX0: 0, prof: null, hover: null, loading: false};
+const loadImg = url => new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = () => rej(new Error('图像读取失败')); i.src = url; });
+const netActive = () => $('net-pane').classList.contains('active') && document.body.dataset.view === 'acquire';
+function netClampX0(x0, width) { return Math.max(0, Math.min(Math.round(x0), Math.max(0, width - netView.zoom))); }
+async function netRefresh(force = false) {
+  if (netView.loading) return;
+  netView.loading = true;
+  try {
+    const meta = await api('net_live/meta'); netView.meta = meta;
+    if (!meta.count) { drawNet(); return; }
+    if (!force && meta.count === netView.shown) { drawNet(); return; }
+    if (netView.x0 === null) netView.x0 = meta.width / 2 - netView.zoom / 2;
+    const x0 = netView.x0 = netClampX0(netView.x0, meta.width);
+    const [ov, roi] = await Promise.all([
+      loadImg(`/api/net_live/image?kind=overview&t=${meta.count}`),
+      loadImg(`/api/net_live/image?kind=roi&x0=${x0}&width=${netView.zoom}&t=${meta.count}`)]);
+    const c = document.createElement('canvas'); c.width = roi.width; c.height = roi.height;
+    const cx = c.getContext('2d', {willReadFrequently: true}); cx.drawImage(roi, 0, 0);
+    const d = cx.getImageData(0, 0, roi.width, roi.height).data, n = roi.width, rows = roi.height;
+    const mean = new Float32Array(n), lo = new Uint8Array(n).fill(255), hi = new Uint8Array(n);
+    for (let y = 0; y < rows; y++) for (let x = 0; x < n; x++) { const v = d[(y * n + x) * 4]; mean[x] += v; if (v < lo[x]) lo[x] = v; if (v > hi[x]) hi[x] = v; }
+    for (let x = 0; x < n; x++) mean[x] /= rows;
+    Object.assign(netView, {ov, roi, roiX0: x0, prof: {mean, lo, hi}, shown: meta.count});
+    drawNet();
+  } catch (e) { /* 服务短暂不可用时下次再试 */ }
+  finally { netView.loading = false; }
+}
+(async function netLoop() {
+  for (;;) {
+    if (netActive()) await netRefresh();
+    await sleep(netActive() && netView.meta.active ? 120 : 700);
+  }
+})();
+function netNiceStep(span, target) { const raw = span / target, p = 10 ** Math.floor(Math.log10(raw)); return [1, 2, 5, 10].map(k => k * p).find(v => v >= raw) || 10 * p; }
+function drawNet() {
+  const m = netView.meta || {};
+  $('net-info').textContent = !m.configured && !m.count ? '网口未配置：设置 → 网络 → 配置并测试，再点「实时」'
+    : !m.count ? '网口已配置：点「实时」后板子开始传图（只在内存，不存盘）'
+    : `#${m.count} · 块 ${m.block_id} · ${m.width} × ${m.height}${m.fps ? ` · ${m.fps} 张/秒` : ''}${m.every ? ` · 每 ${m.every} 块传 1 块` : ''} · 仅内存` + (m.active ? '' : ' · 已停止，显示最后一张');
+  $('net-save').disabled = !m.count;
+  const W = m.width || 16384, z = netView.zoom, x0 = netView.roiX0;
+  // 整行缩略图 + 放大框
+  let fit = fitCanvas($('net-overview'));
+  if (fit) {
+    const {ctx, w, h} = fit;
+    if (netView.ov) {
+      ctx.imageSmoothingEnabled = true; ctx.drawImage(netView.ov, 0, 0, w, h);
+      const rx = w * x0 / W, rw = Math.max(2, w * z / W);
+      ctx.strokeStyle = '#ffb020'; ctx.lineWidth = 1.5; ctx.strokeRect(rx + .5, 1, rw, h - 2);
+    } else { ctx.fillStyle = '#6f747c'; ctx.font = '12px ' + cssVar('--sans'); ctx.textAlign = 'center'; ctx.fillText('还没有网口实时图', w / 2, h / 2 + 4); }
+  }
+  $('net-roi-label').textContent = netView.roi ? `放大 x ${x0}–${x0 + z - 1}（${z} px）` : '';
+  // 原始分辨率放大
+  fit = fitCanvas($('net-roi'));
+  if (fit && netView.roi) {
+    const {ctx, w, h} = fit, sx = w / netView.roi.width;
+    ctx.imageSmoothingEnabled = false; ctx.drawImage(netView.roi, 0, 0, w, h);
+    if (netView.hover !== null) { ctx.strokeStyle = 'rgba(255,176,32,.9)'; ctx.lineWidth = 1; const px = Math.floor(netView.hover) * sx; ctx.strokeRect(px + .5, 0.5, Math.max(1, sx) - 1, h - 1); }
+    if (sx >= 8) { ctx.strokeStyle = 'rgba(255,255,255,.08)'; ctx.beginPath(); for (let i = 1; i < netView.roi.width; i++) { const x = Math.round(i * sx) + .5; ctx.moveTo(x, 0); ctx.lineTo(x, h); } ctx.stroke(); }
+  }
+  // 逐像素轮廓
+  fit = fitCanvas($('net-profile'));
+  if (!fit) return;
+  const {ctx, w, h} = fit, prof = netView.prof;
+  const X0 = PLOT.left, X1 = w - PLOT.right, Y0 = 8, Y1 = h - 22, n = prof ? prof.mean.length : z;
+  const X = i => X0 + (X1 - X0) * (i + .5) / n, Y = v => Y1 - (Y1 - Y0) * v / 255;
+  ctx.font = '10.5px ' + cssVar('--mono'); ctx.lineWidth = 1; ctx.strokeStyle = cssVar('--plot-grid'); ctx.fillStyle = cssVar('--plot-axis');
+  for (const v of [0, 64, 128, 192, 255]) { ctx.beginPath(); ctx.moveTo(X0, Math.round(Y(v)) + .5); ctx.lineTo(X1, Math.round(Y(v)) + .5); ctx.stroke(); ctx.textAlign = 'right'; ctx.fillText(v, X0 - 8, Y(v) + 3.5); }
+  const step = netNiceStep(n, 8); ctx.textAlign = 'center';
+  for (let i = 0; i <= n; i += step) { const x = X0 + (X1 - X0) * i / n; ctx.beginPath(); ctx.moveTo(Math.round(x) + .5, Y0); ctx.lineTo(Math.round(x) + .5, Y1); ctx.stroke(); ctx.fillText(x0 + i, Math.min(Math.max(x, X0 + 14), X1 - 18), h - 7); }
+  if (!prof) { $('net-contrast').textContent = ''; return; }
+  ctx.beginPath(); for (let i = 0; i < n; i++) ctx.lineTo(X(i), Y(prof.hi[i])); for (let i = n - 1; i >= 0; i--) ctx.lineTo(X(i), Y(prof.lo[i])); ctx.closePath(); ctx.fillStyle = cssVar('--plot-band'); ctx.fill();
+  ctx.beginPath(); for (let i = 0; i < n; i++) ctx.lineTo(X(i), Y(prof.mean[i])); ctx.strokeStyle = cssVar('--accent'); ctx.lineWidth = 1.5; ctx.stroke();
+  if (n <= 400) { ctx.fillStyle = cssVar('--accent'); for (let i = 0; i < n; i++) { ctx.beginPath(); ctx.arc(X(i), Y(prof.mean[i]), 1.6, 0, 7); ctx.fill(); } }
+  // 对比度：窗口内列平均的 (最大 - 最小) / (最大 + 最小)，对线对就是调制度 M
+  let a = 255, b = 0; for (let i = 0; i < n; i++) { a = Math.min(a, prof.mean[i]); b = Math.max(b, prof.mean[i]); }
+  $('net-contrast').textContent = `窗口内 最暗 ${a.toFixed(1)} · 最亮 ${b.toFixed(1)} · 调制度 ${(b + a > 0 ? (b - a) / (b + a) : 0).toFixed(3)}`;
+  if (netView.hover !== null) {
+    const i = Math.max(0, Math.min(n - 1, Math.floor(netView.hover)));
+    ctx.strokeStyle = cssVar('--ink-2'); ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(Math.round(X(i)) + .5, Y0); ctx.lineTo(Math.round(X(i)) + .5, Y1); ctx.stroke();
+    $('net-readout').textContent = `x ${x0 + i}   均 ${prof.mean[i].toFixed(1)}   最小 ${prof.lo[i]}   最大 ${prof.hi[i]}`;
+  } else $('net-readout').textContent = '';
+}
+function netHoverFrom(e, plotted) {
+  const r = e.currentTarget.getBoundingClientRect(), n = netView.prof ? netView.prof.mean.length : netView.zoom;
+  const left = plotted ? PLOT.left : 0, right = plotted ? r.width - PLOT.right : r.width;
+  const f = (e.clientX - r.left - left) / (right - left);
+  netView.hover = f >= 0 && f <= 1 ? f * n : null; drawNet();
+}
+function netPan(dx) { if (!netView.meta.width) return; netView.x0 = netClampX0(netView.roiX0 + dx, netView.meta.width); netRefresh(true); }
 
 /* ---------- 主刷新 ---------- */
 const ACTION_NAMES = {probe: '检查板卡', prepare: '加载程序与驱动', status: '采集卡体检', preflight: '检查采集条件', capture: '采集', snap: '单帧采集',
-  live: '实时采集', fetch_last: '保存到电脑', save_sd: '存到 SD 卡', dmesg: '读取内核日志', release: '卸载驱动', stream: '连续运行', short_record: '短录存 SD', replay: '离线回放', network: '配置网口',
+  live: '实时采集', fetch_last: '保存到电脑', save_sd: '存到 SD 卡', dmesg: '读取内核日志', release: '卸载驱动', stream: '吞吐测试', scan: '整片扫描', scan_fetch: '重新传输扫描', scan_discard: '丢弃板上扫描', replay: '离线回放', network: '配置网口',
   card_xml: '导出采集卡 XML', card_set: '写采集卡参数', camera_probe: '读取相机型号', camera_xml: '导出相机 XML', camera_regs: '读取寄存器表',
-  camera_set: '写相机参数', camera_get: '读取相机参数', camera_preset: '切换单线模式', board_session: '一键上板测试', driver: '重新加载驱动', bench: 'CPU 基准', prepare_stream: '加载连续程序'};
+  camera_set: '写相机参数', camera_get: '读取相机参数', camera_preset: '切换单线模式', board_session: '一键上板测试', driver: '重新加载驱动', bench: 'CPU 基准', prepare_stream: '加载连续程序', wrap_check: '4 GiB 回绕验证', update_sd: '经网口更新 SD 卡'};
 function sb(id, cls, text, title = '') { const e = $(id); e.firstElementChild.className = 'dot' + (cls ? ' ' + cls : ''); e.lastElementChild.textContent = text; e.title = title; }
 function uiReady() { const s = latest; return !!(s.connected && s.shell_ready && s.identity_ok && !s.busy && !initRunning); }
 
@@ -465,12 +561,12 @@ function update(s) {
   $('device-dot').className = 'dot' + (!s.connected ? '' : initialized ? ' ok' : ' warn');
   const liveRunning = !!s.live?.running || (running && job.action === 'live');
   $('snap').disabled = !ready; $('live-start').disabled = liveRunning ? stopRequested : !ready; $('live-start').classList.toggle('on', liveRunning);
-  $('live-start').title = liveRunning ? '再点一次停止实时采集' : '连续采图，每 2–4 秒刷新一次；采集中也能改曝光、数字位移等';
+  $('live-start').title = liveRunning ? '再点一次停止流式实时对焦' : '流式实时对焦（200 行窗口，约 4–5 Hz 刷新）；期间改曝光、数字位移会自动生效';
   $('stop').disabled = !running || stopRequested;
   $('stop').title = running ? (job.action === 'live' ? '停止实时采集（当前这一帧采完后结束）' : `中断：${ACTION_NAMES[job.action] || job.action}`) : '停止当前操作';
   $('fetch').disabled = !shell || s.busy || !s.last_frame;
   $('save-sd').disabled = !shell || s.busy || !s.last_frame;
-  $('nav-run').hidden = !(running && (job.action === 'stream' || job.action === 'short_record'));
+  $('nav-run').hidden = !(running && ['stream', 'scan', 'scan_fetch'].includes(job.action));
 
   // 状态栏：当前作业
   const box = $('sb-job');
@@ -506,12 +602,12 @@ function update(s) {
 
   // 通用按钮可用性
   document.querySelectorAll('[data-action]').forEach(b => { const basic = ['probe', 'dmesg', 'fetch_last'].includes(b.dataset.action); b.disabled = !shell || s.busy || initRunning || (!basic && !s.identity_ok); });
-  for (const id of ['net-setup', 'card-set', 'start-stream', 'start-short']) $(id).disabled = !ready;
-  $('stream-stop').disabled = !(running && (job.action === 'stream' || job.action === 'short_record')) || stopRequested;
+  for (const id of ['net-setup', 'card-set', 'start-stream']) $(id).disabled = !ready;
+  $('stream-stop').disabled = !(running && job.action === 'stream') || stopRequested;
   $('replay').disabled = s.busy; $('stream-seconds').disabled = $('stream-processor').disabled = s.busy;
-  $('short-seconds').disabled = $('short-mode').disabled = s.busy;
 
-  updateCamera(s, ready); updateAcquire(s, ready); updateFlow(s); updateStream(s); updateShortHint(s); updateSystem(s, ready); updateImage(s);
+  updateCamera(s, ready); updateAcquire(s, ready); updateFlow(s); updateStream(s); updateSystem(s, ready); updateImage(s);
+  if (window.scanUpdate) scanUpdate(s, ready);
 
   // 日志
   for (const e of s.events) {
@@ -534,7 +630,7 @@ function updateStream(s) {
   const rate = ended && Number(ended.elapsed_ms) > 0 ? Number(ended.bytes) / 1e6 / (Number(ended.elapsed_ms) / 1000) : null;
   $('stream-rate').textContent = rate === null || unknown ? '—' : rate.toFixed(0) + ' MB/s';
   $('tile-rate').className = 'kpi primary' + (rate === null || replay ? '' : rate >= 240 ? ' ok' : rate >= 160 ? ' warn' : ' bad');
-  $('stream-decision').textContent = unknown ? '不可确认' : failed ? '需核查' : result.processor === 'candidates' && result.sequence ? `候选 ${result.above_threshold}` : '—';
+  $('stream-decision').textContent = unknown ? '不可确认' : failed ? '需核查' : ['candidates', 'pl'].includes(result.processor) && result.sequence ? `${result.processor === 'pl' ? '颗粒' : '候选'} ${result.above_threshold}` : '—';
   const full = ended && Number(ended.queue_full_events) > 0;
   $('stream-summary').textContent = unknown ? '没有确认连续程序已经停止，之前的结果不能算数。查看日志和板上进程。'
     : ended ? `${replay ? '离线回放' : '本次运行'}：接收 ${ended.received ?? '—'} 块，处理 ${ended.processed ?? '—'} 块，块号不连续 ${ended.id_discontinuities ?? '—'} 次，队列峰值 ${ended.queue_peak ?? '—'}，队列满 ${ended.queue_full_events ?? '—'} 次，错误码 ${ended.error ?? '—'}。`
@@ -563,30 +659,23 @@ function updateSystem(s, ready) {
   $('net-state').textContent = s.net?.pc_ip ? `已连通 → ${s.net.pc_ip}:${s.net.port}` : '未配置，回传走串口';
   $('local-dir').textContent = s.captures || '—';
   $('prepared').textContent = s.checks?.prepared ? '已加载到板上内存' : '尚未加载';
+  const pl = s.pl || {}, st = pl.selftest, cal = pl.calib;
+  $('pl-state').textContent = pl.loaded ? `已加载 · ID ${pl.id} · ${pl.at?.slice(11) || ''}` : '未加载 · 板子每次重启后要重新加载（不动 BOOT.BIN）';
+  $('pl-selftest').disabled = $('pl-calib').disabled = !ready || !pl.loaded;
+  const au = pl.autostart, boot = au?.this_boot;
+  $('auto-state').textContent = !au ? '未知 · 「从 SD 加载程序」后显示'
+    : (au.installed ? '已开启（下次上电自动拷程序、加载驱动和 PL）' : '未开启') +
+      (boot ? ` · 本次开机：程序 ${boot.programs === 'copied' ? '已拷' : boot.programs || '?'}，驱动 ${boot.driver || '?'}，PL ${boot.pl === 'loaded' ? '已加载' : boot.pl || '?'}（开机后 ${boot.finished || '?'} s 完成）` : '');
+  const parts = [];
+  if (st) parts.push(`自检：${st.ok ? '通过' : '不通过'}，${st.rows} 行，${st.arm_checked ? `与 ARM 不一致 ${st.mismatches} 处` : '未和 ARM 比对'}，PL ${Math.round(st.pl_mpx_s)} Mpx/s（满速要 246）`);
+  if (cal) parts.push(`标定：${cal.um_per_px.toFixed(4)} µm/像素，${cal.um_per_row.toFixed(4)} µm/行，相机倾斜 ${cal.camera_tilt_deg.toFixed(2)}°，点阵 ${cal.lattice_cols}×${cal.lattice_rows}（${cal.dots_used} 点），用时 ${(cal.all_s || 0).toFixed(1)} s${cal.warnings?.length ? ' · ' + cal.warnings.join(' ') : ''}`);
+  $('pl-result').textContent = parts.length ? parts.join('；') : '实时检测：采集页「连续接收」的处理方式选「PL 实时检测」。';
   const rows = s.bench || [], fastest = Math.max(...rows.map(r => r.x15k), 1);
   if (rows.length && changed('bench', rows)) $('bench-table').replaceChildren(...rows.map(r => {
     const tr = el('tr'), bar = el('div', 'bar' + (r.x15k < 1 ? ' bad' : '')), fill = el('i'); fill.style.width = Math.max(3, 100 * r.x15k / fastest) + '%'; bar.append(fill);
     const cell = el('td'); cell.append(bar);
     tr.append(el('td', '', r.name), el('td', '', r.mbps.toFixed(0)), el('td', '', r.x15k.toFixed(2) + ' ×'), cell); return tr;
   }));
-}
-
-function updateShortHint(s) {
-  const sec = Math.max(1, Math.min(60, Number($('short-seconds').value) || 20));
-  const mode = $('short-mode').value;
-  const width = s.checks?.card?.CameraWidth || 16384;
-  const rate = s.camera?.params?.LineRate?.value || s.checks?.card?.LineRateHz || 0;
-  if (!rate) {
-    $('short-hint').textContent = mode === 'direct_sd'
-      ? `极低速直写 SD 卡（不占 /tmp，上限 4 GB）；仅适合行频 ≤ 1500 Hz。`
-      : `先录进 /tmp 再拷回 SD 卡；按当前 /tmp 可用空间自动设字节上限，录满或到期安全停录。`;
-    return;
-  }
-  const mbps = (width * rate) / 1e6;
-  const totalMb = mbps * sec;
-  const warn = mode === 'direct_sd' && mbps > 25 ? ' · 注意：当前码率过高，直写 SD 极可能堵队列报错，建议改用「先录内存再存 SD」或降行频。'
-    : mode === 'ram_sd' && totalMb > 1300 ? ' · 体积接近 /tmp 内存盘上限，执行时会自动按板载剩余空间安全封顶。' : '';
-  $('short-hint').textContent = `当前 ${width} × ${Math.round(rate)} Hz ≈ ${mbps.toFixed(1)} MB/s，${sec} 秒约 ${(totalMb / 1024).toFixed(2)} GB${warn}`;
 }
 
 function updateImage(s) {
@@ -724,6 +813,7 @@ async function showSource(id, open = true) {
 const CONFIRM = {
   release: ['卸载驱动？', '采集卡会被释放，采图和连续运行都要重新加载驱动后才能用。', '卸载', true],
   board_session: ['开始一键上板测试？', '大约 4–6 分钟，期间会改相机和采集卡的运行时参数（断电恢复）。\n拍实拍图时请保持场景不动、画面有亮有暗。', '开始'],
+  update_sd: ['经网口更新 SD 卡上的程序？', '把电脑上 dist/glass-capture 写进板上 SD 卡：板子先下载到内存核对，再写卡、读回核对，最后替换（旧版改名 glass-capture.prev）。完成后自动「从 SD 卡重新加载」。期间不要给板子断电。', '更新'],
   camera_preset: ['切换到单线模式？', '相机 ClConfiguration = Base、DeviceTapGeometry = 3；采集卡 CameraWidth = 16384；然后体检。\n只改运行时的值，断电恢复。', '切换'],
 };
 function bind() {
@@ -811,17 +901,10 @@ function bind() {
       await openLocalPGM(file);
     } catch (err) { toast(err.message, true); } finally { e.target.value = ''; }
   };
-  // 连续运行与短录
+  // 吞吐测试（整片扫描的控件在 scan.js）
   $('start-stream').onclick = () => act('stream', {seconds: Number($('stream-seconds').value), processor: $('stream-processor').value});
-  $('short-seconds').oninput = $('short-mode').onchange = () => updateShortHint(latest);
-  $('start-short').onclick = async () => {
-    const sec = Math.round(Number($('short-seconds').value));
-    const storage = $('short-mode').value;
-    if (!Number.isInteger(sec) || sec < 1 || sec > 60) return toast('短录时长需为 1–60 秒。', true);
-    const modeName = storage === 'direct_sd' ? '低速直写 SD 卡' : '先录内存再拷 SD 卡';
-    if (!(await ask('开始短录长图并存 SD 卡？', `时长 ${sec} 秒，方式：${modeName}。\n${$('short-hint').textContent}\n期间若发生丢块会自动报错停机，不会保留残缺长图。`, '开始短录'))) return;
-    act('short_record', {seconds: sec, storage});
-  };
+  $('pl-selftest').onclick = () => act('pl_selftest', {source: 'frame', bin: 3});
+  $('pl-calib').onclick = () => act('pl_calib', {source: $('pl-src').value, line_rate: latest?.camera?.params?.LineRate?.value || 10000});
   $('replay').onclick = () => act('replay');
   $('run-dma-link').onclick = () => openSettings('sec-driver');
   // 设置
@@ -830,7 +913,7 @@ function bind() {
     if ($(id).classList.contains('on')) return;
     if (await ask(`切换到${fast ? '快速' : '标准'} DMA？`, '会卸载并重新加载驱动，同时放开相机串口。正在进行的采集会被打断。', '切换')) act('driver', {dma_fast: fast});
   };
-  $('net-pc').value = recall('sg-net-pc', ''); $('net-board').value = recall('sg-net-board', '');
+  $('net-pc').value = recall('sg-net-pc', '') || '192.168.1.10'; $('net-board').value = recall('sg-net-board', '') || '192.168.1.20';
   $('net-setup').onclick = () => { const pc = $('net-pc').value.trim(), board = $('net-board').value.trim(); store('sg-net-pc', pc); store('sg-net-board', board); act('network', {pc_ip: pc, board_ip: board}); };
   $('snap-fetch').checked = recall('sg-snap-fetch', '0') === '1';
   $('snap-fetch').onchange = () => store('sg-snap-fetch', $('snap-fetch').checked ? '1' : '0');
@@ -844,7 +927,15 @@ function bind() {
   $('log-close').onclick = () => setLog(false);
   $('log-open').onclick = () => { $('settings').hidden = true; setLog(true); };
   $('log-size').onclick = () => { $('logdock').classList.toggle('tall'); $('log-size').textContent = $('logdock').classList.contains('tall') ? '恢复' : '加高'; requestAnimationFrame(drawAll); };
-  if (window.ResizeObserver) { const ro = new ResizeObserver(() => drawAll()); ro.observe($('profile-pane')); ro.observe($('focus-dock')); }
+  // 网口实时图
+  $('net-zoom').onchange = () => { const center = netView.roi ? netView.roiX0 + netView.zoom / 2 : null; netView.zoom = +$('net-zoom').value; if (center !== null) netView.x0 = center - netView.zoom / 2; netRefresh(true); };
+  $('net-overview').onclick = e => { const r = e.currentTarget.getBoundingClientRect(), W = netView.meta.width || 16384; netView.x0 = netClampX0((e.clientX - r.left) / r.width * W - netView.zoom / 2, W); netRefresh(true); };
+  $('net-roi').onwheel = e => { e.preventDefault(); netPan(Math.sign(e.deltaY || e.deltaX) * netView.zoom / 4); };
+  $('net-roi').onmousemove = e => netHoverFrom(e, false);
+  $('net-profile').onmousemove = e => netHoverFrom(e, true);
+  $('net-roi').onmouseleave = $('net-profile').onmouseleave = () => { netView.hover = null; drawNet(); };
+  $('net-save').onclick = async () => { try { const r = await api('net_live_save', {}); toast('已保存：' + r.path); } catch (e) { toast(e.message, true); } };
+  if (window.ResizeObserver) { const ro = new ResizeObserver(() => drawAll()); ro.observe($('profile-pane')); ro.observe($('focus-dock')); new ResizeObserver(() => drawNet()).observe($('net-pane')); }
   else window.addEventListener('resize', drawAll);
 }
 
@@ -856,7 +947,12 @@ async function init() {
     for (const f of files) { const b = el('button', 'source-file'); b.dataset.id = f.id; b.append(el('span', '', f.title), el('small', '', f.path)); b.onclick = () => showSource(f.id); $('source-files').append(b); }
     await showSource('architecture', false);
     document.dispatchEvent(new Event('workbench-ready'));
-    await refreshPorts(); await poll(); setInterval(poll, 700);
+    await refreshPorts();
+    (async function schedulePoll() {
+      await poll();
+      const fast = !!(latest.live?.running || (latest.busy && latest.job?.action === 'live'));
+      setTimeout(schedulePoll, fast ? 150 : 700);
+    })();
     if (!latest.connected) togglePop('device-pop');
   } catch (e) { toast('中控台初始化失败：' + e.message, true); }
 }

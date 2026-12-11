@@ -8,10 +8,12 @@
 
 ## 这个仓库是什么状态
 
-**2026-11-14：16384 × 2000 已在 ZCU102 实板采通**（相机和卡都 Base 3 Tap，一根线），相机经 GenCP 可读写。
-下一步：DMA 提速到 15 kHz（246 MB/s）、测试图验位、调亮，然后按 `docs/design/detection_plan.md`（检测方案）做光学、真值样片和算法。**现状和下一步看 `docs/NEXT_STEPS.md`。**
+- **2026-11-14**：`16384 × 2000` 实板采通（单线 Base 3 Tap），相机 GenCP 可读写。
+- **2026-11-21**：`dma_fast=1`（1 MiB 缓存 DMA）实板验证通过；`5000 Hz × 20s` 连续短录长图（`16384 × 100000`，50 块零丢块）与中控台存 SD 卡、网页分块看超大 PGM 跑通。
+- **2026-11-30**：流式实时对焦（`sg3000-stream --processor focus` + `CameraHeight=200` 自动切回 + `SGFOCUS` 精简输出）已实现并重编 `dist/glass-capture/`，待拷卡上板验证；定制打标玻璃板在途。
+- **详细现状、当前分支和下一步看 `docs/NEXT_STEPS.md`；给 AI 助手的规则看 `CLAUDE.md` / `GEMINI.md`。**
 
-**要上板：看 `docs/BRINGUP.md`。** 板上程序已编译好放在 `dist/glass-capture/`，拷到 SD 卡即可；中控台 设置 → 诊断 →「一键上板测试」一次跑完待测项。
+**要上板：看 `docs/BRINGUP.md`。** 板上程序已编译好放在 `dist/glass-capture/`，拷到 SD 卡根目录覆盖 `glass-capture/` 即可；中控台 设置 → 诊断 →「一键上板测试」一次跑完 M1 待测项。
 
 ## 从哪读起
 

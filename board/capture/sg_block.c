@@ -143,7 +143,12 @@ int sg_block_header_check(const struct sg_block_header *h, uint32_t expect_seq,
 /* ==== 收一个包的数据（DMA）============================================= */
 
 /* 把卡上 DDR 里 [source, source+length) 搬到 dst，每次最多 SG_DMA_CHUNK 字节。
- * 每次的超时 = min(单次 DMA 超时, 整块剩余时间)。 */
+ * 每次的超时 = min(单次 DMA 超时, 整块剩余时间)。
+ *
+ * 4 GiB 回绕（2026-12-05 实板）：卡的 src_addr 是从 0 起单调递增的 32 位字节地址，
+ * 连续采集累计到 4 GiB 时会有一块跨过 2^32（实测第 1311 块：src=0xffdc0000，len=0x320000）。
+ * 地址按 32 位自然回绕（source + done 是 uint32 运算），而驱动拒绝单次 DMA 跨 2^32，
+ * 所以每次 DMA 在 2^32 处截断，后半段从地址 0 接着读。是否真是这样回绕，用 sg3000-stream --wrap-check 实测比对。 */
 static int dma_payload(struct sg_capture_session *s, const struct sg_capture_options *o,
                        uint64_t deadline_ms, uint32_t source,
                        unsigned char *dst, uint32_t total)
@@ -167,6 +172,13 @@ static int dma_payload(struct sg_capture_session *s, const struct sg_capture_opt
 
         if (length > s->dma_chunk) {
             length = s->dma_chunk;
+        }
+        {
+            uint32_t address = source + done;                       /* 32 位自然回绕 */
+            uint64_t room = (UINT64_C(1) << 32) - address;          /* 到 2^32 还剩多少 */
+            if (length > room) {
+                length = (uint32_t)room;
+            }
         }
         timeout = o->dma_timeout_ms;
         if (remaining < timeout) {
@@ -199,6 +211,7 @@ static int receive_packets(struct sg_capture_session *s, const struct sg_capture
     unsigned packets = 0;
     int completed = 0;
 
+    s->block_wrapped = 0;
     while (!completed) {
         uint64_t end, source_end;
         int is_last;
@@ -225,7 +238,7 @@ static int receive_packets(struct sg_capture_session *s, const struct sg_capture
         }
 
         end        = (uint64_t)h.dest_offset + h.payload_len;   /* 这包数据结束的位置 */
-        source_end = (uint64_t)h.src_addr + h.payload_len;      /* 在卡 DDR 里的结束位置 */
+        source_end = (uint64_t)h.src_addr + h.payload_len;      /* 在卡 DDR 里的结束位置（> 2^32 = 跨 4 GiB 回绕）*/
 
         if (packets == 0) {
             /* 第一个包：定下整块容量。 */
@@ -246,7 +259,6 @@ static int receive_packets(struct sg_capture_session *s, const struct sg_capture
         is_last = (h.seq & SG_SEQ_LAST) != 0;
 
         if (end > capacity ||                       /* 不能写出整块之外 */
-            source_end > (UINT64_C(1) << 32) ||     /* 卡上地址只有 32 位 */
             (is_last && (h.lines == 0 || end != (uint64_t)width * h.lines))) {
             /* 最后一包：已收字节数必须正好 = 宽 × 行数 */
             return -EPROTO;
@@ -258,6 +270,12 @@ static int receive_packets(struct sg_capture_session *s, const struct sg_capture
             if (frame->data == NULL) {
                 return -ENOMEM;
             }
+        }
+
+        /* 跨 4 GiB 的包：不再拒收，拆两段读（见 dma_payload），但计数并标记，绝不静默。 */
+        if (source_end > (UINT64_C(1) << 32)) {
+            s->stats.addr_wraps++;
+            s->block_wrapped = 1;
         }
 
         /* 把这一包的数据搬进来。 */

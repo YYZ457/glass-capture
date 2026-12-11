@@ -199,28 +199,16 @@ static double span_mean(const double *m, uint32_t a, uint32_t b)
     return s / (b - a);
 }
 
-int sg_pgm_profile(const uint8_t *img, uint32_t width, uint32_t height, uint32_t bins, struct sg_pgm_profile *out)
+static void compute_profile_from_mean(const double *m, uint32_t width, uint32_t bins,
+                                      struct sg_pgm_profile *out)
 {
-    uint64_t *sum, seg_n[SG_FOCUS_SEGMENTS];
-    uint32_t hist[2551], x, y, b, best_x = 0;
-    double *m, total_sq = 0, seg_sq[SG_FOCUS_SEGMENTS], best = 0, p1, p99;
-    uint64_t seen;
+    uint64_t seg_n[SG_FOCUS_SEGMENTS], seen;
+    uint32_t hist[2551], x, b, best_x = 0;
+    double total_sq = 0, seg_sq[SG_FOCUS_SEGMENTS], best = 0, p1, p99;
 
-    if (!img || !out || height == 0 || width < 128 || bins < 8 || bins > SG_PROFILE_MAX_BINS || bins > width) return -EINVAL;
     memset(out, 0, sizeof *out);
-    sum = calloc(width, sizeof *sum);
-    m = malloc((size_t)width * sizeof *m);
-    if (!sum || !m) {
-        free(sum); free(m);
-        return -ENOMEM;
-    }
-    for (y = 0; y < height; ++y) {
-        const uint8_t *row = img + (size_t)y * width;
-        for (x = 0; x < width; ++x) sum[x] += row[x];
-    }
     memset(hist, 0, sizeof hist);
     for (x = 0; x < width; ++x) {
-        m[x] = (double)sum[x] / height;
         hist[(uint32_t)(m[x] * 10.0 + 0.5)]++;
     }
 
@@ -291,6 +279,77 @@ int sg_pgm_profile(const uint8_t *img, uint32_t width, uint32_t height, uint32_t
             out->edge_width_px = x90 > x10 ? x90 - x10 : 0.0;
         }
     }
+}
+
+int sg_pgm_profile(const uint8_t *img, uint32_t width, uint32_t height, uint32_t bins, struct sg_pgm_profile *out)
+{
+    uint64_t *sum;
+    uint32_t x, y;
+    double *m;
+
+    if (!img || !out || height == 0 || width < 128 || bins < 8 || bins > SG_PROFILE_MAX_BINS || bins > width) return -EINVAL;
+    sum = calloc(width, sizeof *sum);
+    m = malloc((size_t)width * sizeof *m);
+    if (!sum || !m) {
+        free(sum); free(m);
+        return -ENOMEM;
+    }
+    for (y = 0; y < height; ++y) {
+        const uint8_t *row = img + (size_t)y * width;
+        for (x = 0; x < width; ++x) sum[x] += row[x];
+    }
+    for (x = 0; x < width; ++x) m[x] = (double)sum[x] / height;
+    compute_profile_from_mean(m, width, bins, out);
+    free(sum); free(m);
+    return 0;
+}
+
+int sg_pgm_focus_window(const uint8_t *img, uint32_t width, uint32_t height, uint32_t window_rows,
+                        uint32_t bins, struct sg_pgm_check *stats, struct sg_pgm_profile *out)
+{
+    uint64_t *sum, hist[256], total_sum = 0, n;
+    uint32_t rows, start_y, x, y;
+    uint8_t or_all = 0;
+    double *m;
+
+    if (!img || !stats || !out || height == 0 || width < 128 || bins < 8 || bins > SG_PROFILE_MAX_BINS || bins > width) return -EINVAL;
+    rows = (window_rows && window_rows < height) ? window_rows : height;
+    start_y = height - rows;
+    sum = calloc(width, sizeof *sum);
+    m = malloc((size_t)width * sizeof *m);
+    if (!sum || !m) {
+        free(sum); free(m);
+        return -ENOMEM;
+    }
+    memset(stats, 0, sizeof *stats);
+    memset(hist, 0, sizeof hist);
+    for (y = start_y; y < height; ++y) {
+        const uint8_t *row = img + (size_t)y * width;
+        for (x = 0; x < width; ++x) {
+            uint8_t v = row[x];
+            sum[x] += v;
+            hist[v]++;
+            or_all |= v;
+        }
+    }
+    n = (uint64_t)width * rows;
+    for (x = 0; x < 256; ++x) total_sum += hist[x] * (uint64_t)x;
+    stats->width = width;
+    stats->height = rows;
+    stats->or_all = or_all;
+    for (x = 0; x < 256 && !hist[x]; ++x) {}
+    stats->min = (uint8_t)x;
+    for (x = 255; x > 0 && !hist[x]; --x) {}
+    stats->max = (uint8_t)x;
+    stats->mean = (double)total_sum / (double)n;
+    stats->p1 = percentile(hist, n, 0.01);
+    stats->p50 = percentile(hist, n, 0.50);
+    stats->p99 = percentile(hist, n, 0.99);
+    stats->saturated = hist[255];
+    stats->all_zero = hist[0] == n;
+    stats->all_255 = hist[255] == n;
+    for (x = 0; x < width; ++x) m[x] = (double)sum[x] / rows;
+    compute_profile_from_mean(m, width, bins, out);
     free(sum); free(m);
     return 0;
 }

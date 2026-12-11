@@ -6,7 +6,7 @@
  *   0 "GCAP"   4 u16 版本=1   6 u16 类型   8 u64 序号   16 u32 block_id
  *   20 u32 负载字节数   24 u32 负载 CRC32（和 Python zlib.crc32 相同）   28 u32 保留=0
  * 类型 1 原图块：u32 width, u32 height, width×height 字节
- * 类型 2 候选：  u32 count, u32 flags（bit0 = 截断）, 再 count × 32 字节（x0 y0 x1 y1 area peak 各 u32，cx cy 各 f32）
+ * 类型 2 候选：  u32 count, u32 flags（bit0 截断、bit1 有符号行、bit2 玻璃范围）, 再 count × 32 字节（x0 y0 x1 y1 area peak 各 u32，cx cy 各 f32）；bit2 时再跟 100 字节玻璃范围
  * 类型 3 状态：  一行 JSON（不带换行）
  *
  * 怎么验证：电脑上跑 rx_tcp.py，发一块已知图，收到的 PGM 的 SHA256 一致。
@@ -19,6 +19,7 @@
 #include <fcntl.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,6 +30,7 @@
 
 #include "tx_tcp.h"
 #include "sg_err.h"
+#include "sg_plproc.h"
 
 #define HEADER_SIZE   32
 #define VERSION       1
@@ -208,6 +210,13 @@ int tx_tcp_connect(struct tx_tcp *t, const char *host, uint16_t port, uint32_t t
         close(fd);
         return err ? -err : -EIO;
     }
+    /* 关掉 Nagle：每条消息是"小头 + 大块数据"，尾部不满一个包的数据会等对方 ACK，
+     * 碰上 Windows 默认 200 ms 延迟确认就每张卡 ~200 ms（2026-12-05 实测预览只有 2.5 张/秒）。
+     * 失败不影响正确性，只是慢，所以不当错误。 */
+    {
+        int one = 1;
+        (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    }
     t->fd = fd;
     return 0;
 }
@@ -242,8 +251,23 @@ int tx_tcp_send_frame(struct tx_tcp *t, const struct sg_capture_frame *f, uint32
     return send_pixels(t, f->block_id, f->data, f->width, f->height, timeout_ms);
 }
 
-int tx_tcp_send_candidates(struct tx_tcp *t, uint32_t block_id, const struct sg_candidate *c,
-                           uint32_t count, int truncated, uint32_t timeout_ms)
+#define GLASS_SIZE 100u
+
+/* 玻璃范围 25 个 32 位字：index rows_used level；det_left/right 各 found edge kind inner；
+ * left/right 各 state edge inner kind held jumped；roi_x0 roi_x1 */
+static void put_glass(unsigned char *p, const struct sg_glass_block *g)
+{
+    const int32_t v[25] = {(int32_t)g->index, (int32_t)g->rows_used, (int32_t)g->level,
+                           g->det_left.found, g->det_left.edge, g->det_left.kind, g->det_left.inner,
+                           g->det_right.found, g->det_right.edge, g->det_right.kind, g->det_right.inner,
+                           g->left.state, g->left.edge, g->left.inner, g->left.kind, g->left.held, g->left.jumped,
+                           g->right.state, g->right.edge, g->right.inner, g->right.kind, g->right.held, g->right.jumped,
+                           g->roi_x0, g->roi_x1};
+    for (int i = 0; i < 25; ++i) put32(p + 4 * i, (uint32_t)v[i]);
+}
+
+int tx_tcp_send_candidates_ex(struct tx_tcp *t, uint32_t block_id, const struct sg_candidate *c, uint32_t count,
+                              uint32_t flags, const struct sg_glass_block *glass, uint32_t timeout_ms)
 {
     unsigned char prefix[8], *body;
     uint32_t i;
@@ -252,7 +276,9 @@ int tx_tcp_send_candidates(struct tx_tcp *t, uint32_t block_id, const struct sg_
     if ((c == NULL && count) || count > SG_CANDIDATES_MAX_LABELS) {
         return -EINVAL;
     }
-    body = malloc((size_t)count * CAND_SIZE + 1);
+    flags = glass ? ((flags & 3u) | SG_CAND_FLAG_GLASS) : (flags & 3u);
+    const size_t tail = glass ? GLASS_SIZE : 0;
+    body = malloc((size_t)count * CAND_SIZE + tail + 1);
     if (body == NULL) {
         return -ENOMEM;
     }
@@ -272,12 +298,22 @@ int tx_tcp_send_candidates(struct tx_tcp *t, uint32_t block_id, const struct sg_
         put32(p + 24, fx);
         put32(p + 28, fy);
     }
+    if (glass) {
+        put_glass(body + (size_t)count * CAND_SIZE, glass);
+    }
     put32(prefix, count);
-    put32(prefix + 4, truncated ? 1u : 0u);
+    /* bit0 截断；bit1 行坐标是相对本块首行的有符号 32 位（PL 检测，颗粒可跨块，见 sg_plproc.h）；bit2 后跟玻璃范围 */
+    put32(prefix + 4, flags);
     ret = send_message(t, TYPE_CANDS, block_id, prefix, sizeof(prefix),
-                       body, (size_t)count * CAND_SIZE, timeout_ms);
+                       body, (size_t)count * CAND_SIZE + tail, timeout_ms);
     free(body);
     return ret;
+}
+
+int tx_tcp_send_candidates(struct tx_tcp *t, uint32_t block_id, const struct sg_candidate *c,
+                           uint32_t count, int truncated, uint32_t timeout_ms)
+{
+    return tx_tcp_send_candidates_ex(t, block_id, c, count, (uint32_t)truncated & 3u, NULL, timeout_ms);
 }
 
 int tx_tcp_send_status(struct tx_tcp *t, uint32_t block_id, const char *json, uint32_t timeout_ms)
@@ -332,9 +368,15 @@ static int tcp_publish(void *context, const struct sg_image_view *view,
         uint32_t count;
         int truncated;
 
-        ret = sg_candidates_last(s->candidates, &c, &count, &truncated);
-        if (!ret) {
-            ret = tx_tcp_send_candidates(s->tcp, view->card_block_id, c, count, truncated, timeout_ms);
+        if (sg_plproc_is(s->candidates)) {
+            uint32_t flags = 0;
+            const struct sg_glass_block *glass = NULL;
+            ret = sg_plproc_last(s->candidates, &c, &count, &flags);
+            if (!ret && sg_plproc_glass(s->candidates, &glass)) glass = NULL;
+            if (!ret) ret = tx_tcp_send_candidates_ex(s->tcp, view->card_block_id, c, count, flags, glass, timeout_ms);
+        } else {
+            ret = sg_candidates_last(s->candidates, &c, &count, &truncated);
+            if (!ret) ret = tx_tcp_send_candidates(s->tcp, view->card_block_id, c, count, truncated, timeout_ms);
         }
         if (ret) {
             return ret;

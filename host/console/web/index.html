@@ -12,12 +12,12 @@
   <div class="brand"><svg viewBox="0 0 20 20" aria-hidden="true"><rect x="1" y="1" width="18" height="18" rx="4"/><path d="M5 7h10M5 10h10M5 13h6"/></svg>GlassCapture</div>
   <nav class="modes" aria-label="工作区">
     <button class="mode active" data-view="acquire">采集</button>
-    <button class="mode" data-view="run">连续运行<span class="mode-dot" id="nav-run" hidden></span></button>
+    <button class="mode" data-view="run">整片扫描<span class="mode-dot" id="nav-run" hidden></span></button>
     <button class="mode" data-view="offline">离线分析</button>
   </nav>
   <div class="tools" id="acq-tools">
     <button class="tool" id="snap" title="采集一帧并计算线轮廓、亮度和对焦指标"><svg viewBox="0 0 20 20"><rect x="3" y="5" width="14" height="11" rx="2"/><circle cx="10" cy="10.5" r="3"/><path d="M7.5 5l1-2h3l1 2"/></svg><span>单帧</span></button>
-    <button class="tool" id="live-start" title="连续采图，每 2–4 秒刷新一次，用于调亮度和对焦"><svg viewBox="0 0 20 20"><path d="M6 4.5v11l9-5.5z"/></svg><span>实时</span></button>
+    <button class="tool" id="live-start" title="流式实时对焦（200 行窗口，约 4–5 Hz 刷新），用于调亮度和对焦"><svg viewBox="0 0 20 20"><path d="M6 4.5v11l9-5.5z"/></svg><span>实时</span></button>
     <button class="tool" id="stop" title="停止当前操作" disabled><svg viewBox="0 0 20 20"><rect x="5" y="5" width="10" height="10" rx="1.5"/></svg><span>停止</span></button>
     <span class="tool-sep"></span>
     <button class="tool" id="fetch" title="把板上最新的一帧传回电脑（网口约 1 秒，串口约 7 分钟）"><svg viewBox="0 0 20 20"><path d="M10 3v9M6 8.5l4 4 4-4M4 16h12"/></svg><span>保存到电脑</span></button>
@@ -83,6 +83,7 @@
         <div class="tabs" role="tablist">
           <button class="tab active" data-pane="profile-pane">线轮廓</button>
           <button class="tab" data-pane="image-pane">图像</button>
+          <button class="tab" data-pane="net-pane" title="网口传回的原图（只在内存里，不存盘）：整行缩略 + 原始分辨率放大 + 逐像素轮廓">网口实时图</button>
         </div>
         <span class="stage-info" id="snap-at"></span>
         <span class="stage-info mono right" id="profile-readout"></span>
@@ -109,6 +110,27 @@
           </div>
           <div class="viewer"><div class="empty" id="image-empty">没有图像（可点「保存到电脑」，或用「存到 SD 卡」断电拔卡后点右上方「打开 PGM…」读取）</div><canvas id="image" hidden></canvas></div>
           <p class="fine path" id="board-frame" hidden></p>
+        </div>
+        <div class="pane" id="net-pane">
+          <div class="pane-bar">
+            <span class="stage-info" id="net-info">网口未配置</span>
+            <span class="right row">
+              <label class="fine">放大窗口
+                <select id="net-zoom" title="放大区域宽多少像素；越窄放得越大">
+                  <option value="128">128 px</option><option value="256">256 px</option><option value="512" selected>512 px</option>
+                  <option value="1024">1024 px</option><option value="2048">2048 px</option>
+                </select></label>
+              <button class="btn sm" id="net-save" disabled title="只把当前这一张存进采集目录">保存这一张</button>
+            </span>
+          </div>
+          <div class="net-body">
+            <div class="net-cap"><span>整行（16384 px，按列平均缩小）· 点击选择放大位置</span><span class="mono" id="net-roi-label"></span></div>
+            <canvas id="net-overview" aria-label="整行缩略图，点击选择放大位置"></canvas>
+            <div class="net-cap"><span>原始分辨率放大（最近邻，不插值）· 滚轮左右平移</span><span class="mono" id="net-readout"></span></div>
+            <canvas id="net-roi" aria-label="原始分辨率放大"></canvas>
+            <div class="net-cap"><span>放大窗口内逐像素轮廓（每列对 200 行求平均，阴影 = 行间最小–最大）</span><span class="mono" id="net-contrast"></span></div>
+            <canvas id="net-profile" aria-label="放大窗口内逐像素列平均灰度"></canvas>
+          </div>
         </div>
       </div>
 
@@ -184,40 +206,107 @@
     </aside>
   </section>
 
-  <!-- ---------- 连续运行 ---------- -->
+  <!-- ---------- 整片扫描（scan.js）---------- -->
   <section class="view" id="run">
-    <div class="stage padded">
-      <div class="run-head"><h2>连续接收与处理</h2><span class="tag" id="stream-badge">未开始</span></div>
-      <div class="kpis">
-        <div class="kpi primary" id="tile-rate"><small>吞吐</small><b id="stream-rate">—</b><em>目标 246 MB/s（15 kHz × 16384）</em></div>
-        <div class="kpi"><small>已处理块</small><b id="stream-count">—</b></div>
-        <div class="kpi"><small>当前块 / 尺寸</small><b id="stream-block">—</b></div>
-        <div class="kpi"><small>灰度范围 / 均值</small><b id="stream-gray">—</b></div>
-        <div class="kpi"><small>判定</small><b id="stream-decision">—</b></div>
+    <div class="stage">
+      <div class="stage-bar">
+        <div class="tabs" role="tablist">
+          <button class="tab run-tab active" data-runpane="scan-pane">整片扫描</button>
+          <button class="tab run-tab" data-runpane="tput-pane" title="只测吞吐和块号连续性，不存图">吞吐测试</button>
+        </div>
+        <span class="tag" id="scan-badge">未开始</span>
+        <span class="right row">
+          <select id="scan-list" aria-label="已扫描的玻璃"><option value="">还没有扫描</option></select>
+          <button class="btn sm" id="scan-reload" title="重新读取扫描目录">刷新</button>
+        </span>
       </div>
-      <div class="report" id="stream-summary"></div>
+      <div class="run-pane active" id="scan-pane">
+        <div class="scan-top">
+          <div class="kpis scan-kpis">
+            <div class="kpi primary"><small id="scan-k1-label">已录</small><b id="scan-k1">—</b><em id="scan-k1-sub"></em></div>
+            <div class="kpi"><small>图像尺寸</small><b id="scan-size">—</b><em id="scan-size-sub"></em></div>
+            <div class="kpi"><small>颗粒候选</small><b id="scan-count">—</b><em id="scan-count-sub"></em></div>
+          </div>
+          <div class="report" id="scan-report"></div>
+        </div>
+        <div class="scan-body">
+          <div class="scan-ov-col">
+            <div class="net-cap"><span>整片缩略（8×8）</span><span class="seg mini" id="scan-kind"><button data-kind="min" class="on" title="每 8×8 取最暗：暗颗粒缩小后仍可见">最暗</button><button data-kind="mean" title="每 8×8 取平均">平均</button><button data-kind="max" title="每 8×8 取最亮：亮颗粒缩小后仍可见">最亮</button></span></div>
+            <div class="scan-ov-box" id="scan-ov-box"><canvas id="scan-ov" aria-label="整片玻璃缩略图，点击选择放大位置"></canvas><div class="strip-empty" id="scan-empty">扫描完成后显示整片玻璃</div></div>
+          </div>
+          <div class="scan-roi-col">
+            <div class="net-cap"><span id="scan-roi-label">原始像素（点左边缩略图选位置；滚轮上下移，Shift+滚轮左右移）</span>
+              <span class="row"><label class="fine" for="scan-zoom">宽</label><select id="scan-zoom"><option value="256">256 px</option><option value="512">512 px</option><option value="1024" selected>1024 px</option><option value="2048">2048 px</option><option value="4096">4096 px</option></select></span></div>
+            <div class="scan-roi-box"><canvas id="scan-roi" aria-label="原始分辨率局部"></canvas></div>
+            <div class="net-cap"><span class="mono" id="scan-readout"></span><span class="mono" id="scan-roi-pos"></span></div>
+            <div class="scan-cands">
+              <div class="candidate-heading"><h3>候选（按面积从大到小，前 300 个）</h3><span class="fine" id="scan-cand-note"></span></div>
+              <div class="candidate-scroll"><table><thead><tr><th>#</th><th>x</th><th>y</th><th>宽 × 高</th><th>面积</th><th>峰值</th></tr></thead><tbody id="scan-cand-rows"></tbody></table></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="run-pane stage padded" id="tput-pane">
+        <div class="run-head"><h2>吞吐测试（不存图）</h2><span class="tag" id="stream-badge">未开始</span>
+          <span class="right row"><select id="stream-seconds" aria-label="时长"><option value="30">30 秒</option><option value="60">60 秒</option><option value="300">5 分钟</option><option value="0">直到停止</option></select>
+            <select id="stream-processor" aria-label="处理"><option value="stats">灰度统计</option><option value="candidates">颗粒候选</option><option value="pl">PL 实时检测</option></select>
+            <span class="fine">DMA <b id="run-dma">—</b></span><button class="btn xs ghost" id="run-dma-link">更改</button>
+            <button class="btn sm primary" id="start-stream">开始</button><button class="btn sm" id="stream-stop" disabled>停止</button>
+            <button class="btn sm ghost" id="replay" title="回放随包的合成记录，不碰硬件">离线回放</button></span></div>
+        <div class="kpis">
+          <div class="kpi primary" id="tile-rate"><small>吞吐</small><b id="stream-rate">—</b><em>目标 246 MB/s（15 kHz × 16384）</em></div>
+          <div class="kpi"><small>已处理块</small><b id="stream-count">—</b></div>
+          <div class="kpi"><small>当前块 / 尺寸</small><b id="stream-block">—</b></div>
+          <div class="kpi"><small>灰度范围 / 均值</small><b id="stream-gray">—</b></div>
+          <div class="kpi"><small>判定</small><b id="stream-decision">—</b></div>
+        </div>
+        <div class="report" id="stream-summary"></div>
+      </div>
     </div>
     <aside class="inspector">
-      <div class="insp-head"><div><b>运行参数</b></div></div>
+      <div class="insp-head"><div><b>整片扫描</b><span class="fine">录一整片玻璃，传到电脑看</span></div></div>
       <div class="props flat">
-        <div class="prop"><label for="stream-seconds">时长</label>
-          <div class="ctl"><select id="stream-seconds"><option value="30">30 秒</option><option value="60">60 秒</option><option value="300">5 分钟</option><option value="0">直到停止</option></select></div></div>
-        <div class="prop"><label for="stream-processor">处理</label>
-          <div class="ctl"><select id="stream-processor"><option value="stats">灰度统计</option><option value="candidates">颗粒候选</option></select></div></div>
-        <div class="prop"><label>DMA 模式</label>
-          <div class="ctl"><span class="val" id="run-dma">—</span><button class="btn xs ghost" id="run-dma-link">更改</button></div></div>
+        <div class="prop"><label for="scan-storage">保存到</label>
+          <div class="ctl"><select id="scan-storage"><option value="pc">电脑 D 盘（网口）</option><option value="sd">SD 卡（没网线时）</option></select></div></div>
+        <div class="prop"><label for="scan-seconds">录制时长</label>
+          <div class="ctl"><select id="scan-seconds"><option value="0">直到点停止</option><option value="5">5 秒</option><option value="10">10 秒</option><option value="20">20 秒</option><option value="30">30 秒</option></select></div></div>
+        <div class="prop"><label for="scan-speed">传送速度<small>可选，只用来换算长度</small></label>
+          <div class="ctl"><input id="scan-speed" type="number" min="0" max="2000" step="0.1" placeholder="—"><span class="unit">mm/s</span></div></div>
+        <p class="fine" id="scan-hint"></p>
         <div class="row actions">
-          <button class="btn primary grow" id="start-stream">开始</button>
-          <button class="btn grow" id="stream-stop" disabled>停止</button>
+          <button class="btn primary grow" id="scan-start">开始扫描</button>
+          <button class="btn grow" id="scan-stop" disabled>停止</button>
         </div>
-        <button class="btn sm ghost block" id="replay" title="回放随包的合成记录，不碰硬件">离线回放（合成数据）</button>
-        <div class="prop-sep">短录长图（存 SD 卡）</div>
-        <div class="prop"><label for="short-seconds">短录时长</label>
-          <div class="ctl"><input id="short-seconds" type="number" min="1" max="60" step="1" value="20"><span class="unit">秒</span></div></div>
-        <div class="prop"><label for="short-mode">写入路径</label>
-          <div class="ctl"><select id="short-mode"><option value="ram_sd">先录内存再存 SD（防丢块 · 5 kHz 推荐）</option><option value="direct_sd">极低速直写 SD（仅 ≤1.5 kHz）</option></select></div></div>
-        <p class="fine" id="short-hint">会连续拼接所有采集块并写回 SD 卡；若发生丢块会自动中止。</p>
-        <button class="btn primary block" id="start-short">短录并存 SD 卡</button>
+        <div id="scan-pending" hidden>
+          <div class="prop-note warn" id="scan-pending-text"></div>
+          <div class="row actions"><button class="btn grow" id="scan-refetch">重新传输</button><button class="btn grow danger" id="scan-discard">丢弃</button></div>
+        </div>
+        <div class="prop-sep">步骤</div>
+        <ol class="scan-steps fine">
+          <li>先在「采集」页对好焦、调好曝光和行频（行频 ≈ 传送速度 ÷ 每行 µm）。</li>
+          <li>玻璃放在相机前面一点，点「开始扫描」。</li>
+          <li>让玻璃匀速通过；整片完全离开视场后点「停止」。</li>
+          <li>自动传到电脑（百兆网约 11 MB/s，千兆约 100 MB/s），左边出整片缩略图。</li>
+        </ol>
+        <div class="prop-sep">颗粒候选（电脑上跑，第一版算法）</div>
+        <div class="prop"><label for="scan-threshold">阈值<small>|像素 − 列均值|</small></label>
+          <div class="ctl"><input id="scan-threshold" type="number" min="1" max="255" step="1" value="25"><span class="unit">DN</span></div></div>
+        <div class="prop"><label for="scan-minarea">最小面积</label>
+          <div class="ctl"><input id="scan-minarea" type="number" min="1" max="100000" step="1" value="4"><span class="unit">px</span></div></div>
+        <div class="row actions"><button class="btn grow" id="scan-detect" disabled>检测这一片</button><button class="btn grow" id="scan-detect-stop" hidden>停止检测</button></div>
+        <p class="fine" id="scan-detect-state"></p>
+        <p class="fine">每 2000 行一块，用本块每列平均当背景（和板上算法一致）；跨块边界的颗粒会被切成两个。玻璃前后沿所在的块会出大面积候选。</p>
+        <div class="prop-sep">标定板自动标定（1 mm 点阵）</div>
+        <p class="fine">扫一片铬点阵标定板，选中它点下面的按钮：自动找点、认出 1 mm 点阵，算出每像素、每行多少 µm，相机和板子歪了多少。1.9 GB 的扫描约 2 分钟。</p>
+        <div class="row actions"><button class="btn grow" id="scan-calib" disabled>用这一片标定</button><button class="btn grow" id="scan-calib-stop" hidden>停止标定</button></div>
+        <p class="fine" id="scan-calib-state"></p>
+        <div class="calib-out" id="scan-calib-out" hidden>
+          <table class="calib-table"><tbody id="scan-calib-rows"></tbody></table>
+          <ul class="calib-warn fine" id="scan-calib-warn"></ul>
+          <div class="row actions"><button class="btn grow" id="scan-calib-use">设为当前标定</button></div>
+        </div>
+        <p class="fine" id="scan-calib-active"></p>
+        <label class="fine check"><input type="checkbox" id="scan-square"> 原始像素按当前标定显示（方像素、去掉相机倾斜）</label>
       </div>
     </aside>
   </section>
@@ -343,6 +432,8 @@
         <div class="set-block">
           <div class="set-row"><div><b>板上程序</b><span class="fine" id="prepared">尚未加载</span></div>
             <button class="btn" data-action="prepare" title="SD 卡只读挂载，拷到板上内存后校验版本">从 SD 卡重新加载</button></div>
+          <div class="set-row"><div><b>经网口更新 SD 卡</b><span class="fine">不用拔卡：把电脑上 dist/glass-capture 写进板上 SD 卡（两次 SHA256 核对，旧版留在 glass-capture.prev），再自动重新加载 · 需先配好网口</span></div>
+            <button class="btn" data-action="update_sd">更新</button></div>
         </div>
         <div class="set-block">
           <div class="set-row"><div><b>卸载驱动</b><span class="fine">释放采集卡</span></div><button class="btn danger" data-action="release">卸载</button></div>
@@ -355,7 +446,7 @@
           <div class="set-row"><div><b>板子 → 电脑</b><span class="fine" id="net-state">未配置，回传走串口</span></div></div>
           <div class="row">
             <label class="field grow">电脑 IP<input id="net-pc" placeholder="192.168.1.10" autocomplete="off"></label>
-            <label class="field grow">板子 IP<input id="net-board" placeholder="已配置可留空" autocomplete="off"></label>
+            <label class="field grow">板子 IP<input id="net-board" placeholder="192.168.1.20（留空则自动用电脑同网段 .20）" autocomplete="off"></label>
             <button class="btn primary" id="net-setup">配置并测试</button>
           </div>
           <p class="fine">网线直连，电脑网卡先设成上面的固定 IP。配置后回传一帧约 1 秒。</p>
@@ -370,7 +461,18 @@
         </div>
         <div class="set-block">
           <div class="set-row"><div><b>CPU 处理速度</b><span class="fine">不碰采集卡 · 约 10 秒 · 倍数 ≥ 1 表示单核跟得上 15 kHz</span></div><button class="btn" data-action="bench">运行</button></div>
+          <div class="set-row"><div><b>4 GiB 地址回绕验证</b><span class="fine">约 30 秒（10 kHz）· 先在相机里开测试图（水平渐变）再运行 · 跨界那块与前一块逐字节一致才算通过</span></div><button class="btn" data-action="wrap_check">运行</button></div>
           <table class="data"><thead><tr><th>环节</th><th>MB/s</th><th>相对 15 kHz</th><th></th></tr></thead><tbody id="bench-table"><tr><td colspan="4" class="fine">尚未运行</td></tr></tbody></table>
+        </div>
+        <div class="set-block" id="pl-block">
+          <div class="set-row"><div><b>PL 检测核</b><span class="fine" id="pl-state">未加载 · 板子每次重启后要重新加载（不动 BOOT.BIN）</span></div><button class="btn" data-action="pl_load">加载 PL</button></div>
+          <div class="set-row"><div><b>开机自启</b><span class="fine" id="auto-state">未知 · 「从 SD 加载程序」后显示</span></div>
+            <div class="row"><button class="btn" data-action="autostart_install" title="SD 根目录加 sgimage.ub 和 uEnv.txt；原 image.ub、BOOT.BIN 不动。上电后自动拷程序、加载驱动和 PL">开启</button><button class="btn" data-action="autostart_remove" title="删掉 SD 根目录的 uEnv.txt 和 sgimage.ub，回到原厂引导">关闭</button></div></div>
+          <div class="set-row"><div><b>PL 自检</b><span class="fine">用板上最新一帧：PL 和 ARM 参考实现各跑一遍、输出字逐个比对，并测 PL 速度</span></div><button class="btn" id="pl-selftest">运行</button></div>
+          <div class="set-row"><div><b>板上标定</b><span class="fine">PL 找暗点 + ARM 认点阵、拟合，和电脑版同一套规则 · 图源：</span>
+            <select id="pl-src" aria-label="图源"><option value="scan">整片扫描（板上内存）</option><option value="pushed">从电脑传上去的图</option><option value="frame">最新一帧</option></select></div>
+            <button class="btn" id="pl-calib">运行</button></div>
+          <p class="fine" id="pl-result">实时检测：采集页「连续接收」的处理方式选「PL 实时检测」。</p>
         </div>
         <div class="set-block">
           <div class="set-row"><div><b>日志</b><span class="fine">每次操作的命令与回显也存在电脑的 runtime 文件夹</span></div>
@@ -402,7 +504,8 @@
           <li><b>调亮度</b><p>点「实时」。先加光、开光圈，再调曝光时间（不超过一行的时间）、数字位移、TDI。背景灰度 150–200、无饱和。</p></li>
           <li><b>对焦与调平</b><p>放一条与扫描线垂直的黑白直边，拧对焦环使锐度最大、边缘宽度 ≤ 2 px；再换横跨视场的刻度尺，看 8 段锐度是否等高。两面都要检，最后把焦点推到玻璃厚度中间（1 mm 玻璃约 0.33 mm）。</p></li>
           <li><b>平场校正</b><p>镜头、光源、行频、增益确定后：相机属性 → 平场校正，选用户组 → 暗场 → 亮场 → 启用。不保存，断电要重做。</p></li>
-          <li><b>连续运行</b><p>设置 → 驱动与程序切到「快速」DMA，再到「连续运行」开始。吞吐需达到 246 MB/s，且无队列满、无块号不连续。</p></li>
+          <li><b>吞吐测试</b><p>设置 → 驱动与程序切到「快速」DMA，再到「整片扫描 → 吞吐测试」开始。吞吐需达到 246 MB/s，且无队列满、无块号不连续。</p></li>
+          <li><b>整片扫描</b><p>「整片扫描」页：点开始 → 让玻璃匀速通过 → 整片过去后点停止。板上先录进内存（约 3 GB，15 kHz 约 12 秒），再分块经网口传到电脑 D 盘（每块 CRC 校验），出整片缩略图、原始像素放大和候选检测。</p></li>
         </ol>
         <p class="fine">完整步骤和排查见仓库 docs/BRINGUP.md。所有修改只改运行时的值，中控台不提供保存到相机的入口。</p>
       </section>
@@ -454,4 +557,5 @@
 <div id="toast" role="status" hidden></div>
 <script src="/app.js"></script>
 <script src="/defects.js"></script>
+<script src="/scan.js"></script>
 </body></html>

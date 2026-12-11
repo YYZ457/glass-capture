@@ -21,8 +21,12 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-PROGRAMS = ("sg3000-capture", "sg3000-stream", "sg_status")
-SCRIPTS = {"board_session.sh": REPO / "board" / "scripts" / "board_session.sh"}   # 总是取仓库里的版本
+PROGRAMS = ("sg3000-capture", "sg3000-stream", "sg_status", "sg3000-pl")
+# PL 比特流（fpga/sg_pl 生成，约 26 MB，不进 git）。不给 --bit 时用默认构建目录里的；都没有就保留输出目录里已有的。
+BIT_NAME = "sg_pl.bit.bin"
+BIT_DEFAULT = Path("D:/SG3000_Captures/fpga_build/out") / BIT_NAME
+SCRIPTS = {"board_session.sh": REPO / "board" / "scripts" / "board_session.sh",
+           "autostart.sh": REPO / "board" / "scripts" / "autostart.sh"}   # 总是取仓库里的版本；autostart.sh 由开机钩子调用
 CROSS = "aarch64-linux-gnu-"
 
 
@@ -54,6 +58,7 @@ def main(argv=None):
     parser.add_argument("--bin-dir", type=Path, help="已编译好的程序目录（不再编译）")
     parser.add_argument("--ko", type=Path, help="sg3000_rx.ko，可选")
     parser.add_argument("--out", type=Path, default=REPO / "dist" / "glass-capture")
+    parser.add_argument("--bit", type=Path, help=f"PL 比特流 {BIT_NAME}，可选（默认 {BIT_DEFAULT}）")
     args = parser.parse_args(argv)
 
     bin_dir = args.bin_dir or build(REPO / "board" / "out-arm64")
@@ -67,6 +72,11 @@ def main(argv=None):
         blobs["sg3000_rx.ko"] = ko.read_bytes()
     elif args.ko:
         raise SystemExit(f"--ko {args.ko} does not exist")
+    bit = args.bit or (BIT_DEFAULT if BIT_DEFAULT.exists() else args.out / BIT_NAME)
+    if bit.exists():
+        blobs[BIT_NAME] = bit.read_bytes()
+    elif args.bit:
+        raise SystemExit(f"--bit {args.bit} does not exist")
     if args.out.exists():
         shutil.rmtree(args.out)
     args.out.mkdir(parents=True)

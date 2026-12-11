@@ -34,7 +34,9 @@ struct sg_capture_session {
      * wait_ms 接近 0 而 dma_ms 很大 = DMA 跟不上相机；反过来 = 板子在等相机。 */
     struct {
         uint64_t dma_bytes, dma_calls, dma_ms, wait_ms;
+        uint64_t addr_wraps;       /* 跨 4 GiB（src_addr + 长度 > 2^32）拆两段读的包数 */
     } stats;
+    int block_wrapped;             /* 最近收完的那一块有包跨过 4 GiB（每块开始时清零）*/
     /* 诊断用：采集走到了哪一步、最近一个块头的关键字段。出错时打印，不参与任何判断。 */
     const char *stage;
     struct {

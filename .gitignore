@@ -3,6 +3,8 @@ board/out*/
 board/driver/output/
 *.o
 *.ko
+# PL 比特流太大（约 26 MB），不进 git；由 fpga/sg_pl/build.tcl 重新生成
+dist/glass-capture/sg_pl.bit.bin
 # 例外：实板验证过的驱动随 SD 包一起发（只适用于 5.15.19-xilinx-v2022.1，ABI 检查见 I7 第 8.1 节）
 !dist/glass-capture/sg3000_rx.ko
 *.mod*

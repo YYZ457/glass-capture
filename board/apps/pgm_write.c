@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -168,6 +169,44 @@ static int header_number(FILE *f, unsigned long *out)
         return -EINVAL;
     }
     *out = v;
+    return 0;
+}
+
+int pgm_open_rows(const char *path, FILE **out, uint32_t *width, uint64_t *height)
+{
+    unsigned long w, h, maxval;
+    struct stat st;
+    long offset;
+    FILE *f;
+
+    if (path == NULL || out == NULL || width == NULL || height == NULL) {
+        return -EINVAL;
+    }
+    *out = NULL;
+    f = fopen(path, "rb");
+    if (f == NULL) {
+        return -errno;
+    }
+    if (fgetc(f) != 'P' || fgetc(f) != '5' ||
+        header_number(f, &w) || header_number(f, &h) || header_number(f, &maxval) ||
+        w == 0 || h == 0 || w > 65535 || maxval != 255) {
+        fclose(f);
+        return -EINVAL;
+    }
+    offset = ftell(f);
+    if (offset < 0 || fstat(fileno(f), &st) != 0) {
+        int ret = -errno;
+        fclose(f);
+        return ret ? ret : -EIO;
+    }
+    /* 文件长度必须正好 = 头 + w×h：录到一半的残缺长图不发 */
+    if ((uint64_t)st.st_size != (uint64_t)offset + (uint64_t)w * h) {
+        fclose(f);
+        return -EINVAL;
+    }
+    *out = f;
+    *width = (uint32_t)w;
+    *height = (uint64_t)h;
     return 0;
 }
 

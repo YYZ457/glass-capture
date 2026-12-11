@@ -245,6 +245,7 @@ int sg_pipeline_run(struct sg_source *src, struct sg_processor *proc, struct sg_
             if (st->received == 0) {
                 ret = st->source_error = -ENOSPC;
             }
+            st->limit_reached = 1;
             break;
         }
 

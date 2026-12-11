@@ -22,7 +22,7 @@ TCP，板子主动连电脑（只接受数字 IPv4 地址，板上程序静态�
 | 28 | u32 | 保留 |
 
 - 类型 1 负载：u32 width、u32 height、再接 width×height 字节 Mono8
-- 类型 2 负载：u32 count、u32 flags（bit0 = 板上截断了，候选比发来的多），再接 count × 32 字节：x0 y0 x1 y1 area peak（u32）、cx cy（f32），逐字段小端写，不直接发结构体内存
+- 类型 2 负载：u32 count、u32 flags（bit0 = 板上截断了，候选比发来的多；bit1 = 行坐标 y0、y1 是相对本块首行的**有符号** 32 位，cy 同样相对本块——`--processor pl` 用：颗粒跨块不切开，从前一块开始的 y0 为负），再接 count × 32 字节：x0 y0 x1 y1 area peak（u32，bit1 时 y0 y1 为 i32）、cx cy（f32），逐字段小端写，不直接发结构体内存；bit2 = 后面再跟本块的玻璃范围 100 字节（25 个小端 i32：index rows_used level；det_left、det_right 各 found edge kind inner；left、right 各 state edge inner kind held jumped；roi_x0 roi_x1——字段含义同 `board/processing/sg_glass.h`，板上流式临时结果；电脑端按它给每个候选标 glass = outside / near_edge / inside，只标不删）；其他位为 0，收到未知位要报错
 - 类型 3 负载：一行 JSON（不带换行）
 
 序号从 1 开始逐条 +1；接收端发现序号跳、魔数/版本/长度/CRC 不对，就断开这条连接，不跳过坏消息。

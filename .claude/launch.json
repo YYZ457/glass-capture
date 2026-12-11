@@ -1,0 +1,17 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "console",
+      "runtimeExecutable": "C:\\Users\\YANYZ\\anaconda3\\python.exe",
+      "runtimeArgs": ["host/console/server.py", "--port", "8767"],
+      "port": 8767
+    },
+    {
+      "name": "console-dev",
+      "runtimeExecutable": "C:\\Users\\YANYZ\\anaconda3\\python.exe",
+      "runtimeArgs": ["-X", "utf8", "host/console/server.py", "--port", "8768", "--net-port", "8780"],
+      "port": 8768
+    }
+  ]
+}

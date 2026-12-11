@@ -21,6 +21,7 @@
 #include <getopt.h>
 #include <inttypes.h>
 #include <malloc.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,6 +40,9 @@
 #include "tx_jsonl.h"
 #include "tx_tcp.h"
 #include "sg_candidates.h"
+#include "sg_plproc.h"
+#include "sg_pgmcheck.h"
+#include "pgm_write.h"
 #include "sg_err.h"
 
 static volatile sig_atomic_t stopped;
@@ -56,18 +60,292 @@ struct hardware {
     struct sg_linux_dev dev;
     struct sg_capture_session session;
     struct sg_capture_stream stream;
+    /* 诊断（只打印，不参与判断）：失败时的步骤和块头快照。
+     * 必须在 sg_stream_end 之前拍下，否则停采会覆盖 session.stage。
+     * good_hdr = 最后一个成功块的末包头，用来和失败包对比 src_addr 怎么走。 */
+    int fail_error;
+    const char *fail_stage;
+    uint64_t good_blocks;
+    __typeof__(((struct sg_capture_session *)0)->last_hdr) fail_hdr, good_hdr;
+    /* --wrap-check：留一份上一块，跨 4 GiB 的那一块和紧随其后的一块各与上一块逐字节比；
+     * 另在第 2 块比一次作基线。画面静止（测试图）时三者都应为 0。 */
+    int wrap_check, after_wrap, baseline_done;
+    unsigned char *prev;
+    size_t prev_len;
+    uint32_t prev_block;
 };
+
+static void wrap_compare(struct hardware *h, const struct sg_capture_frame *f, const char *kind)
+{
+    uint64_t mismatched = 0, sum = 0;
+    size_t i;
+
+    for (i = 0; i < f->length; ++i) {
+        int d = (int)f->data[i] - (int)h->prev[i];
+        if (d) {
+            mismatched++;
+            sum += (uint64_t)(d < 0 ? -d : d);
+        }
+    }
+    fprintf(stderr, "WRAPCHECK kind=%s block=%u prev=%u bytes=%zu mismatched=%llu mad=%.4f src=0x%08x\n",
+            kind, f->block_id, h->prev_block, f->length, (unsigned long long)mismatched,
+            f->length ? (double)sum / (double)f->length : 0.0, h->session.last_hdr.src_addr);
+}
+
+static void wrap_check_block(struct hardware *h, const struct sg_capture_frame *f)
+{
+    int wrapped = h->session.block_wrapped;
+
+    if (h->prev && h->prev_len == f->length) {
+        if (wrapped) {
+            wrap_compare(h, f, "wrapped");
+        } else if (h->after_wrap) {
+            wrap_compare(h, f, "after");
+        } else if (!h->baseline_done) {
+            wrap_compare(h, f, "baseline");
+            h->baseline_done = 1;
+        }
+    }
+    h->after_wrap = wrapped;
+    if (h->prev_len != f->length) {
+        unsigned char *p = realloc(h->prev, f->length);
+        if (p == NULL) {
+            free(h->prev);
+            h->prev = NULL;
+            h->prev_len = 0;
+            return;
+        }
+        h->prev = p;
+        h->prev_len = f->length;
+    }
+    memcpy(h->prev, f->data, f->length);
+    h->prev_block = f->block_id;
+}
 
 static int hardware_next(void *context, struct sg_capture_frame *frame)
 {
     struct hardware *h = context;
-    return sg_stream_next(&h->stream, frame);
+    int ret = sg_stream_next(&h->stream, frame);
+
+    if (ret == -EINTR && stopped) {
+        ret = -ECANCELED;               /* Ctrl+C 打断了正在进行的 DMA ioctl：这是取消，不是错误 */
+    }
+
+    if (ret == 0) {
+        h->good_hdr = h->session.last_hdr;
+        h->good_blocks++;
+        if (h->wrap_check && frame->data) {
+            wrap_check_block(h, frame);
+        }
+    } else if (h->fail_error == 0) {
+        h->fail_error = ret;
+        h->fail_stage = h->session.stage;
+        h->fail_hdr = h->session.last_hdr;
+    }
+    return ret;
+}
+
+static void print_header(const char *tag, int valid, uint32_t block_id, uint32_t seq,
+                         uint32_t width, uint32_t lines, uint32_t max_lines, uint32_t payload,
+                         uint32_t dest_offset, uint32_t src)
+{
+    if (!valid) {
+        fprintf(stderr, "%s none\n", tag);
+        return;
+    }
+    fprintf(stderr, "%s block=%u seq=0x%08x width=%u lines=%u max_lines=%u "
+            "payload=%u dest_offset=%u src=0x%08x src_end=0x%09llx\n",
+            tag, block_id, seq, width, lines, max_lines, payload, dest_offset, src,
+            (unsigned long long)src + payload);
+}
+
+/* 失败诊断：和 sg3000-capture 的 FailedStage / LastHeader 同格式，额外给出最后成功的块头。 */
+static void hardware_report_failure(const struct hardware *h)
+{
+    if (h->fail_error == 0) {
+        return;
+    }
+    fprintf(stderr, "FailedStage: %s (error %d) after %llu good blocks\n",
+            h->fail_stage ? h->fail_stage : "unknown", h->fail_error,
+            (unsigned long long)h->good_blocks);
+    print_header("LastHeader", h->fail_hdr.valid, h->fail_hdr.block_id, h->fail_hdr.seq,
+                 h->fail_hdr.width, h->fail_hdr.lines, h->fail_hdr.max_lines,
+                 h->fail_hdr.payload_len, h->fail_hdr.dest_offset, h->fail_hdr.src_addr);
+    print_header("LastGoodHeader", h->good_hdr.valid, h->good_hdr.block_id, h->good_hdr.seq,
+                 h->good_hdr.width, h->good_hdr.lines, h->good_hdr.max_lines,
+                 h->good_hdr.payload_len, h->good_hdr.dest_offset, h->good_hdr.src_addr);
 }
 
 static int hardware_stop(void *context)
 {
     struct hardware *h = context;
     return sg_stream_end(&h->stream);
+}
+
+/* ==== 网口预览：独立线程发原图，不拖慢采集 ============================
+ * 2026-12-05 实板：在处理线程里同步发 3.3 MB 原图，电脑端稍慢时处理线程被卡住，
+ * 队列只有 4 块（10 kHz 下约 80 ms 余量），很快 queue_full → -ENOBUFS，采集被预览拖垮。
+ * 预览只是给人看的：发送线程忙时这一张预览直接跳过（计数 skipped，结束时打印），
+ * 采集数据本身一块不丢。网口出错（断开等）仍然报错结束，不静默。
+ * 只在没有候选输出时使用（候选和原图共用一条 TCP 连接，不能两个线程同时写）。 */
+struct preview {
+    struct tx_tcp *tcp;
+    uint32_t every;
+    uint64_t seen, sent, skipped;
+    uint64_t send_ns, send_ns_max;          /* 每张发送耗时：总和、最大（诊断网口吞吐）*/
+    pthread_t thread;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    unsigned char *buf;
+    size_t cap;
+    uint32_t width, height, block_id;
+    int have, busy, stop, err, started;
+    int owed;                               /* 轮到发时线程正忙：欠一张，线程一空出来就补发 */
+    struct sg_result_sink next;
+};
+
+static void *preview_thread(void *arg)
+{
+    struct preview *p = arg;
+
+    pthread_mutex_lock(&p->mu);
+    for (;;) {
+        struct sg_capture_frame f;
+        int ret;
+
+        while (!p->have && !p->stop) {
+            pthread_cond_wait(&p->cv, &p->mu);
+        }
+        if (!p->have) {
+            break;
+        }
+        p->have = 0;
+        p->busy = 1;
+        memset(&f, 0, sizeof(f));
+        f.data = p->buf;
+        f.width = p->width;
+        f.height = p->height;
+        f.length = (size_t)p->width * p->height;
+        f.block_id = p->block_id;
+        pthread_mutex_unlock(&p->mu);
+        {
+            uint64_t t0 = sg_monotonic_ns(), dt;
+
+            ret = tx_tcp_send_frame(p->tcp, &f, 2000);
+            dt = sg_monotonic_ns() - t0;
+            pthread_mutex_lock(&p->mu);
+            p->send_ns += dt;
+            if (dt > p->send_ns_max) {
+                p->send_ns_max = dt;
+            }
+        }
+        p->busy = 0;
+        if (ret) {
+            p->err = ret;
+            break;
+        }
+        p->sent++;
+    }
+    pthread_mutex_unlock(&p->mu);
+    return NULL;
+}
+
+static int preview_publish(void *context, const struct sg_image_view *v,
+                           const struct sg_processing_result *r, uint32_t timeout_ms)
+{
+    struct preview *p = context;
+    int err = 0;
+
+    int due;
+
+    p->seen++;
+    due = p->every && p->seen % p->every == 0;
+    if (due || p->owed) {
+        pthread_mutex_lock(&p->mu);
+        err = p->err;
+        if (!err) {
+            size_t need = (size_t)v->width * v->height;
+
+            if (p->have || p->busy) {
+                if (due) {
+                    p->skipped++;                   /* 上一张还没发完：这张预览跳过，记一笔欠账 */
+                    p->owed = 1;
+                }
+            } else if (need > p->cap && (p->buf = realloc(p->buf, need)) == NULL) {
+                p->cap = 0;
+                err = -ENOMEM;
+            } else {
+                uint32_t y;
+
+                if (need > p->cap) {
+                    p->cap = need;
+                }
+                for (y = 0; y < v->height; ++y) {
+                    memcpy(p->buf + (size_t)y * v->width, v->pixels + (size_t)y * v->stride, v->width);
+                }
+                p->width = v->width;
+                p->height = v->height;
+                p->block_id = v->card_block_id;
+                p->have = 1;
+                p->owed = 0;
+                pthread_cond_signal(&p->cv);
+            }
+        }
+        pthread_mutex_unlock(&p->mu);
+        if (err) {
+            return err;                             /* 网口断了要报出来，不静默 */
+        }
+    }
+    if (p->next.publish != NULL) {
+        return p->next.publish(p->next.context, v, r, timeout_ms);
+    }
+    return 0;
+}
+
+static int preview_open(struct preview *p, struct tx_tcp *tcp, uint32_t every, struct sg_result_sink next)
+{
+    memset(p, 0, sizeof(*p));
+    p->tcp = tcp;
+    p->every = every;
+    p->next = next;
+    if (pthread_mutex_init(&p->mu, NULL)) {
+        return -ENOMEM;
+    }
+    if (pthread_cond_init(&p->cv, NULL)) {
+        pthread_mutex_destroy(&p->mu);
+        return -ENOMEM;
+    }
+    if (pthread_create(&p->thread, NULL, preview_thread, p)) {
+        pthread_cond_destroy(&p->cv);
+        pthread_mutex_destroy(&p->mu);
+        return -EAGAIN;
+    }
+    p->started = 1;
+    return 0;
+}
+
+/* 等最后一张发完再返回（之后主线程还要在同一连接上发状态），返回网口错误（若有）。 */
+static int preview_close(struct preview *p)
+{
+    int err;
+
+    if (!p->started) {
+        return 0;
+    }
+    pthread_mutex_lock(&p->mu);
+    p->stop = 1;
+    pthread_cond_signal(&p->cv);
+    pthread_mutex_unlock(&p->mu);
+    pthread_join(p->thread, NULL);
+    err = p->err;
+    fprintf(stderr, "NetPreview every=%u sent=%llu skipped=%llu error=%d send_ms_avg=%.1f send_ms_max=%.1f\n",
+            p->every, (unsigned long long)p->sent, (unsigned long long)p->skipped, err,
+            p->sent ? (double)p->send_ns / 1e6 / (double)p->sent : 0.0, (double)p->send_ns_max / 1e6);
+    pthread_cond_destroy(&p->cv);
+    pthread_mutex_destroy(&p->mu);
+    free(p->buf);
+    p->started = 0;
+    return err;
 }
 
 /* 合成源：每隔 delay 毫秒造一块 (i + 块号) 的渐变图，只用于测试 */
@@ -132,14 +410,141 @@ static uint64_t number(const char *s, uint64_t max)
 static void usage(void)
 {
     puts("sg3000-stream 0.2 / interface ABI 1\n"
-         "--source hardware|synthetic --processor stats|candidates --seconds 30 (0=until stopped)\n"
+         "--source hardware|synthetic --processor stats|candidates|focus --seconds 30 (0=until stopped)\n"
          "--max-blocks 0 --max-bytes 0 --queue 4 --max-frame-mib 16 --block-policy observe|strict\n"
          "--process-timeout-ms 2000 --emit-ms 1000 --threshold 128 (candidates: 25) --device PATH\n"
          "--save-pgm PATH (stitch continuous blocks into one P5 PGM; fails if block IDs jump)\n"
+         "Focus: --processor focus --focus-rows 200 --profile-bins 128 --save-last PATH\n"
+         "Diagnose: --wrap-check (compare the block crossing the 4 GiB card address with the previous one)\n"
          "Candidates: --min-area 2 --max-area 0 --max-candidates 4096 --background FILE.csv\n"
+         "PL detect: --processor pl --pl-bin 3|1 --pl-k 428 [--no-glass] (load the bitstream first: sg3000-pl load)\n"
          "Network: --tcp IP[:PORT] (send candidates per block) --tcp-frame-every 0 (send raw block every N)\n"
          "Synthetic only: --width 256 --height 64 --synthetic-delay-ms 50\n"
-         "Output: SGJSON lines to stdout; image file written only when --save-pgm is given.");
+         "Output: SGJSON/SGFOCUS lines to stdout; image file written only when --save-pgm or --save-last is given.");
+}
+
+/* ==== 实时流式对焦处理器 + 精简 SGFOCUS 出口 ============================= */
+
+struct focus_ctx {
+    uint32_t window_rows, bins;
+    uint64_t emit_ns, last_emit_ns;
+    int has_data;
+    struct sg_pgm_check stats;
+    struct sg_pgm_profile prof;
+    const char *save_last_path;
+    uint8_t *last_buf;
+    size_t last_cap, last_len;
+    uint32_t last_w, last_h;
+};
+
+static void hex_encode_profile(char *dst, const uint16_t *vals, uint32_t n)
+{
+    static const char hex[] = "0123456789abcdef";
+    uint32_t i;
+
+    for (i = 0; i < n; ++i) {
+        unsigned v = (vals[i] + 5u) / 10u;
+        if (v > 255u) v = 255u;
+        dst[2u * i] = hex[(v >> 4) & 0xfu];
+        dst[2u * i + 1u] = hex[v & 0xfu];
+    }
+    dst[2u * n] = '\0';
+}
+
+static int focus_process(void *context, const struct sg_image_view *v, uint32_t timeout_ms,
+                         struct sg_processing_result *r)
+{
+    struct focus_ctx *c = context;
+    uint64_t now;
+    int ret;
+
+    (void)timeout_ms;
+    ret = sg_view_validate(v);
+    if (ret) {
+        return ret;
+    }
+    memset(r, 0, sizeof(*r));
+    r->abi = SG_PROCESS_ABI;
+    r->sequence = v->sequence;
+    r->first_line = v->first_line;
+    r->decision = SG_UNKNOWN;
+    r->algorithm = 3;
+    r->pixel_count = v->bytes;
+
+    now = sg_monotonic_ns();
+    if (c->last_emit_ns && now - c->last_emit_ns < c->emit_ns) {
+        c->has_data = 0;
+        return 0;
+    }
+    ret = sg_pgm_focus_window(v->pixels, v->width, v->height, c->window_rows, c->bins,
+                              &c->stats, &c->prof);
+    if (ret) {
+        c->has_data = 0;
+        return ret;
+    }
+    c->last_emit_ns = now;
+    c->has_data = 1;
+    r->minimum = c->stats.min;
+    r->maximum = c->stats.max;
+    r->sum = (uint64_t)(c->stats.mean * (double)v->bytes + 0.5);
+
+    if (c->save_last_path) {
+        if (v->bytes > c->last_cap) {
+            uint8_t *grown = realloc(c->last_buf, (size_t)v->bytes);
+            if (!grown) {
+                return -ENOMEM;
+            }
+            c->last_buf = grown;
+            c->last_cap = (size_t)v->bytes;
+        }
+        memcpy(c->last_buf, v->pixels, (size_t)v->bytes);
+        c->last_len = (size_t)v->bytes;
+        c->last_w = v->width;
+        c->last_h = v->height;
+    }
+    return 0;
+}
+
+static int focus_sink_publish(void *context, const struct sg_image_view *v,
+                              const struct sg_processing_result *r, uint32_t timeout_ms)
+{
+    struct focus_ctx *c = context;
+    char pm[513], plo[513], phi[513], edge[96], buf[2400];
+    int n;
+
+    (void)r;
+    if (!c->has_data) {
+        return 0;
+    }
+    hex_encode_profile(pm, c->prof.mean, c->prof.bins);
+    hex_encode_profile(plo, c->prof.min, c->prof.bins);
+    hex_encode_profile(phi, c->prof.max, c->prof.bins);
+    if (c->prof.edge_found) {
+        snprintf(edge, sizeof(edge), "[%u,%.2f,%.1f]",
+                 c->prof.edge_x, c->prof.edge_width_px, c->prof.edge_contrast);
+    } else {
+        strcpy(edge, "null");
+    }
+    n = snprintf(buf, sizeof(buf),
+                 "SGFOCUS {\"w\":%u,\"h\":%u,\"rows\":%u,\"seq\":%" PRIu64 ","
+                 "\"min\":%u,\"max\":%u,\"mean\":%.2f,\"p1\":%u,\"p50\":%u,\"p99\":%u,"
+                 "\"sat\":%" PRIu64 ",\"or\":%u,\"sharp\":%.2f,\"contrast\":%.1f,"
+                 "\"edge\":%s,\"seg\":[%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f],"
+                 "\"bins\":%u,\"pm\":\"%s\",\"plo\":\"%s\",\"phi\":\"%s\"}\n",
+                 v->width, v->height, c->stats.height, v->sequence,
+                 c->stats.min, c->stats.max, c->stats.mean,
+                 c->stats.p1, c->stats.p50, c->stats.p99,
+                 c->stats.saturated, c->stats.or_all,
+                 c->prof.sharpness, c->prof.contrast, edge,
+                 c->prof.seg_sharpness[0], c->prof.seg_sharpness[1],
+                 c->prof.seg_sharpness[2], c->prof.seg_sharpness[3],
+                 c->prof.seg_sharpness[4], c->prof.seg_sharpness[5],
+                 c->prof.seg_sharpness[6], c->prof.seg_sharpness[7],
+                 c->prof.bins, pm, plo, phi);
+    if (n < 0 || (size_t)n >= sizeof(buf)) {
+        return -EOVERFLOW;
+    }
+    return tx_jsonl_emit(buf, timeout_ms);
 }
 
 /* ==== 连续长图出口：按块无丢行拼接写单个 P5 Mono8 PGM ========================= */
@@ -410,17 +815,22 @@ int main(int argc, char **argv)
         {"process-timeout-ms", 1, 0, 't'}, {"emit-ms", 1, 0, 'e'},
         {"threshold", 1, 0, 'r'}, {"width", 1, 0, 'w'}, {"height", 1, 0, 'h'},
         {"synthetic-delay-ms", 1, 0, 'i'}, {"device", 1, 0, 'D'},
-        {"save-pgm", 1, 0, 'O'},
+        {"save-pgm", 1, 0, 'O'}, {"focus-rows", 1, 0, 'W'}, {"profile-bins", 1, 0, 'P'},
+        {"save-last", 1, 0, 'L'}, {"wrap-check", 0, 0, 'X'},
         {"min-area", 1, 0, 'A'}, {"max-area", 1, 0, 'B'}, {"max-candidates", 1, 0, 'C'},
         {"background", 1, 0, 'G'}, {"tcp", 1, 0, 'T'}, {"tcp-frame-every", 1, 0, 'F'},
+        {"pl-bin", 1, 0, 'H'}, {"pl-k", 1, 0, 'K'}, {"no-glass", 0, 0, 'N'},
         {"version", 0, 0, 'v'}, {"help", 0, 0, '?'}, {0, 0, 0, 0}};
+    struct sg_plproc_params plp = { 3, -1, 4096, 0, 1 };   /* 玻璃范围默认开，--no-glass 关 */
     const char *source_name = "hardware", *processor_name = "stats";
     const char *device = SG_DEFAULT_DEVICE, *background_path = NULL, *tcp_target = NULL;
-    const char *save_pgm_path = NULL;
+    const char *save_pgm_path = NULL, *save_last_path = NULL;
     struct sg_candidate_params cand = { 0, 2, 0, 4096 };
     struct tx_tcp tcp = { -1, 0 };
     struct tx_tcp_sink tcp_sink;
+    static struct preview preview;     /* static：零初始化，goto done 时 preview_close 是空操作 */
     struct pgm_stream pgm;
+    struct focus_ctx focus = { .window_rows = 200, .bins = 128 };
     float *bg_mean = NULL;
     uint32_t bg_width = 0, frame_every = 0;
     int threshold_given = 0, pgm_opened = 0;
@@ -474,11 +884,18 @@ int main(int argc, char **argv)
         case 'G': background_path = optarg; break;
         case 'T': tcp_target = optarg; break;
         case 'F': frame_every = (uint32_t)number(optarg, 1000000); break;
+        case 'H': plp.bin = (int)number(optarg, 3); break;
+        case 'K': plp.k = (int)number(optarg, 4095); break;
+        case 'N': plp.glass_roi = 0; break;
         case 'w': synthetic.width = (uint32_t)number(optarg, 32768); break;
         case 'h': synthetic.height = (uint32_t)number(optarg, 32768); break;
         case 'i': synthetic.delay = (uint32_t)number(optarg, 10000); break;
         case 'D': device = optarg; break;
         case 'O': save_pgm_path = optarg; break;
+        case 'W': focus.window_rows = (uint32_t)number(optarg, 65535); break;
+        case 'P': focus.bins = (uint32_t)number(optarg, 256); break;
+        case 'L': save_last_path = optarg; break;
+        case 'X': hardware.wrap_check = 1; break;
         case 'v': puts("sg3000-stream 0.2 ABI 1"); return 0;
         default:
             usage();
@@ -487,8 +904,11 @@ int main(int argc, char **argv)
     }
     if (optind != argc ||
         (strcmp(source_name, "hardware") && strcmp(source_name, "synthetic")) ||
-        (strcmp(processor_name, "stats") && strcmp(processor_name, "candidates")) ||
+        (strcmp(processor_name, "stats") && strcmp(processor_name, "candidates") &&
+         strcmp(processor_name, "focus") && strcmp(processor_name, "pl")) ||
+        (plp.bin != 1 && plp.bin != 3) ||
         (frame_every && !tcp_target) ||
+        focus.bins < 8 || focus.bins > 256 ||
         !o.queue_depth || !o.max_frame_bytes || !o.processing_timeout_ms || !emit_ms ||
         o.max_frame_bytes * (o.queue_depth + 2u) > UINT64_C(512) * 1024 * 1024 ||
         !synthetic.width || !synthetic.height ||
@@ -517,7 +937,12 @@ int main(int argc, char **argv)
     tx_jsonl_sink(&output, &sink);
 
     /* ---- 组装：处理器 ---- */
-    if (!strcmp(processor_name, "candidates")) {
+    if (!strcmp(processor_name, "focus")) {
+        focus.emit_ns = emit_ms * 1000000u;
+        focus.save_last_path = save_last_path;
+        processor = (struct sg_processor){ &focus, focus_process, NULL };
+        sink = (struct sg_result_sink){ &focus, focus_sink_publish };
+    } else if (!strcmp(processor_name, "candidates")) {
         struct sg_background bg = { 0, NULL, NULL };
 
         cand.threshold = threshold_given ? threshold : 25;
@@ -531,6 +956,21 @@ int main(int argc, char **argv)
             bg.column_mean = bg_mean;
         }
         ret = sg_candidates_open(&processor, &cand, background_path ? &bg : NULL);
+    } else if (!strcmp(processor_name, "pl")) {
+        /* PL 逐像素检测 + ARM 连颗粒；PL 要先用 sg3000-pl load 加载 */
+        char err[256] = "";
+        if (plp.k < 0) {
+            plp.k = plp.bin == 3 ? 428 : 173;
+        }
+        plp.max_candidates = cand.max_candidates;
+        plp.max_frame_bytes = o.max_frame_bytes;
+        ret = sg_plproc_open(&processor, &plp, err, sizeof(err));
+        if (ret) {
+            snprintf(line, sizeof(line), "SGJSON {\"schema\":1,\"event\":\"error\",\"stage\":\"pl_open\",\"error\":%d,\"text\":\"%s\"}\n",
+                     ret, err);
+            (void)tx_jsonl_emit(line, 2000);
+            goto done;
+        }
     } else {
         ret = sg_stats_open(&processor, threshold);
     }
@@ -551,12 +991,21 @@ int main(int argc, char **argv)
             fprintf(stderr, "Cannot connect to %s\n", tcp_target);
             goto done;
         }
-        memset(&tcp_sink, 0, sizeof(tcp_sink));
-        tcp_sink.tcp = &tcp;
-        tcp_sink.candidates = !strcmp(processor_name, "candidates") ? &processor : NULL;
-        tcp_sink.frame_every = frame_every;
-        tcp_sink.next = sink;
-        tx_tcp_sink(&tcp_sink, &sink);
+        if (strcmp(processor_name, "candidates") && strcmp(processor_name, "pl") && frame_every) {
+            /* 只发预览原图：放到独立线程，忙就跳过，不拖慢采集 */
+            ret = preview_open(&preview, &tcp, frame_every, sink);
+            if (ret) {
+                goto done;
+            }
+            sink = (struct sg_result_sink){ &preview, preview_publish };
+        } else {
+            memset(&tcp_sink, 0, sizeof(tcp_sink));
+            tcp_sink.tcp = &tcp;
+            tcp_sink.candidates = (!strcmp(processor_name, "candidates") || !strcmp(processor_name, "pl")) ? &processor : NULL;
+            tcp_sink.frame_every = frame_every;
+            tcp_sink.next = sink;
+            tx_tcp_sink(&tcp_sink, &sink);
+        }
     }
     if (save_pgm_path) {
         ret = pgm_stream_open(&pgm, save_pgm_path, sink);
@@ -588,8 +1037,29 @@ int main(int argc, char **argv)
 
     /* ---- 干活 ---- */
     ret = sg_pipeline_run(&source, &processor, &sink, &o, &stats);
+    if (sg_plproc_is(&processor)) {
+        struct sg_plproc_stats ps;
+        if (!sg_plproc_stats(&processor, &ps) && ps.blocks) {
+            snprintf(line, sizeof(line),
+                     "SGJSON {\"schema\":1,\"event\":\"pl_stats\",\"blocks\":%" PRIu64 ",\"words\":%" PRIu64 ",\"particles\":%" PRIu64 ","
+                     "\"copy_ms_avg\":%.1f,\"pl_wait_ms_avg\":%.1f,\"out_ms_avg\":%.1f,\"feed_ms_avg\":%.1f,\"glass_ms_avg\":%.1f,"
+                     "\"process_ms_avg\":%.1f,\"process_ms_max\":%.1f}\n",
+                     ps.blocks, ps.words, ps.particles, ps.copy_ms / ps.blocks, ps.pl_ms / ps.blocks,
+                     ps.out_ms / ps.blocks, ps.feed_ms / ps.blocks, ps.glass_ms / ps.blocks,
+                     ps.total_ms / ps.blocks, ps.max_ms);
+            (void)tx_jsonl_emit(line, 2000);
+        }
+    }
 
 done:
+    /* 先等预览线程发完最后一张（之后主线程还要在同一连接上发状态）；网口出错要报出来 */
+    e = preview_close(&preview);
+    if (e) {
+        stats.output_error = stats.output_error ? stats.output_error : e;
+        if (!ret) {
+            ret = e;
+        }
+    }
     /* end 是幂等的：流水线里已经调过 stop 的话，这里什么都不做 */
     if (begin_attempted) {
         e = sg_stream_end(&hardware.stream);
@@ -621,6 +1091,28 @@ done:
             ret = pgm.lines == 0 ? -ENODATA : -EPROTO;
         }
     }
+    if (save_last_path && focus.last_buf && focus.last_len > 0 && ret == 0) {
+        struct sg_capture_frame lf;
+        memset(&lf, 0, sizeof(lf));
+        lf.data = focus.last_buf;
+        lf.length = focus.last_len;
+        lf.width = focus.last_w;
+        lf.height = focus.last_h;
+        (void)unlink(save_last_path);
+        e = pgm_write(save_last_path, &lf);
+        if (e) {
+            stats.output_error = e;
+            ret = e;
+        } else {
+            snprintf(line, sizeof(line),
+                     "SAVED_LAST width=%u height=%u bytes=%zu path=%s\n",
+                     lf.width, lf.height, lf.length, save_last_path);
+            e = tx_jsonl_emit(line, 2000);
+            if (!ret) {
+                ret = e;
+            }
+        }
+    }
     snprintf(line, sizeof(line),
              "SGJSON {\"schema\":1,\"event\":\"ended\",\"source\":\"%s\",\"processor\":\"%s\","
              "\"error\":%d,\"source_error\":%d,\"processing_error\":%d,\"output_error\":%d,"
@@ -629,14 +1121,15 @@ done:
              "\"id_discontinuities\":\"%" PRIu64 "\",\"queue_full_events\":\"%" PRIu64 "\","
              "\"queue_peak\":%u,\"elapsed_ms\":\"%" PRIu64 "\","
              "\"dma_chunk\":%u,\"dma_bytes\":\"%" PRIu64 "\",\"dma_ms\":\"%" PRIu64 "\","
-             "\"wait_ms\":\"%" PRIu64 "\"}\n",
+             "\"wait_ms\":\"%" PRIu64 "\",\"addr_wraps\":\"%" PRIu64 "\",\"limit_reached\":%s}\n",
              source_name, processor_name, ret, stats.source_error, stats.processing_error,
              stats.output_error, stats.stop_error, stats.cancelled ? "true" : "false",
              stats.received, stats.processed, stats.bytes, stats.id_discontinuities,
              stats.queue_full_events, stats.queue_peak,
              (stats.finished_ns - stats.started_ns) / 1000000u,
              hardware.session.dma_chunk, hardware.session.stats.dma_bytes,
-             hardware.session.stats.dma_ms, hardware.session.stats.wait_ms);
+             hardware.session.stats.dma_ms, hardware.session.stats.wait_ms,
+             hardware.session.stats.addr_wraps, stats.limit_reached ? "true" : "false");
     e = tx_jsonl_emit(line, 2000);
     if (!ret) {
         ret = e;
@@ -646,6 +1139,8 @@ done:
         (void)tx_tcp_send_status(&tcp, 0, line + 7, 2000);   /* 去掉 "SGJSON " 前缀 */
         tx_tcp_close(&tcp);
     }
+    free(focus.last_buf);
+    free(hardware.prev);
     free(bg_mean);
 
     if (processor.close) {
@@ -656,6 +1151,7 @@ done:
         fcntl(STDOUT_FILENO, F_SETFL, old_flags);
     }
     if (ret) {
+        hardware_report_failure(&hardware);
         fprintf(stderr, "Stream failed: %s (%d)\n", strerror(-ret), ret);
     }
     return ret ? 1 : 0;

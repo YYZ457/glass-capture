@@ -6,6 +6,7 @@
  *   sg3000-capture preflight [--device PATH]
  *   sg3000-capture capture --output FILE.pgm [--device PATH] [--timeout-ms N] [--send IP[:PORT]]
  *   sg3000-capture send FILE.pgm --to IP[:PORT]     把一张图经网口发给电脑（rx_tcp.py）
+ *   sg3000-capture send-long FILE.pgm --to IP[:PORT] [--rows N]   整片扫描长图分块发（每块 CRC32）
  *   sg3000-capture version
  *
  * 组装：sg_io_linux（加锁、打开、INFO 检查）→ sg_session → sg_capture_once → pgm_write
@@ -65,6 +66,7 @@ static void usage(void)
     puts("Usage: sg3000-capture preflight [--device PATH]\n"
          "       sg3000-capture capture --output PATH [--device PATH] [--timeout-ms 1..60000] [--control-timeout-ms 1..2000] [--send IP[:PORT]]\n"
          "       sg3000-capture send FILE.pgm --to IP[:PORT]\n"
+         "       sg3000-capture send-long FILE.pgm --to IP[:PORT] [--rows 2000]   (long scan image, sent in CRC-checked row chunks)\n"
          "       sg3000-capture camera-probe [--device PATH] [--port 0|1] [--baud N]\n"
          "       sg3000-capture camera-xml OUTDIR [--entry N] [--device PATH] [--port 0|1] [--baud N]\n"
          "       sg3000-capture camera-read ADDR [LEN] [--device PATH] [--port 0|1] [--baud N]\n"
@@ -161,6 +163,117 @@ static int send_main(int argc, char **argv)
         fprintf(stderr, "Failed: %s (%d)\n", strerror(-ret), ret);
     }
     return ret ? 1 : 0;
+}
+
+/* sg3000-capture send-long FILE.pgm --to IP[:PORT] [--rows N]
+ * 整片扫描录下的长图（GB 级）不能整张读进内存，也超过 I6 单条 64 MiB 上限：
+ * 按 N 行一块顺序读文件、逐块发 I6 原图消息，block_id = 块序号（从 1 起），每块自带 CRC32。
+ * 电脑端按块号连续、宽度一致、总行数 = 头里的高度来确认收全；任何一块失败立即停止并返回错误。 */
+#define SEND_LONG_TIMEOUT_MS 60000u    /* 一块 32 MB，百兆网约 3 s，留足余量 */
+
+static int send_long_main(int argc, char **argv)
+{
+    struct sg_capture_frame chunk;
+    struct tx_tcp tcp;
+    unsigned long rows_arg = 2000;
+    uint64_t height, done = 0;
+    uint32_t width, index = 0, total;
+    const char *target = NULL;
+    char ip[16];
+    uint16_t port;
+    FILE *f = NULL;
+    int ret, i;
+
+    for (i = 3; i < argc; ++i) {
+        if (!strcmp(argv[i], "--to") && i + 1 < argc) {
+            target = argv[++i];
+        } else if (!strcmp(argv[i], "--rows") && i + 1 < argc) {
+            char *end;
+            errno = 0;
+            rows_arg = strtoul(argv[++i], &end, 10);
+            if (errno || *end || rows_arg < 1 || rows_arg > 100000) {
+                usage();
+                return 2;
+            }
+        } else {
+            usage();
+            return 2;
+        }
+    }
+    if (argc < 3 || target == NULL) {
+        usage();
+        return 2;
+    }
+    ret = pgm_open_rows(argv[2], &f, &width, &height);
+    if (ret) {
+        fprintf(stderr, "Failed: not a complete P5 PGM: %s (%d)\n", argv[2], ret);
+        return 1;
+    }
+    /* 一块不超过 I6 单条 64 MiB */
+    if ((uint64_t)rows_arg * width > (uint64_t)48 * 1024 * 1024) {
+        rows_arg = (unsigned long)((uint64_t)48 * 1024 * 1024 / width);
+    }
+    if ((height + rows_arg - 1) / rows_arg > UINT32_MAX) {
+        fclose(f);
+        return 1;
+    }
+    total = (uint32_t)((height + rows_arg - 1) / rows_arg);
+    memset(&chunk, 0, sizeof(chunk));
+    chunk.data = malloc((size_t)rows_arg * width);
+    if (chunk.data == NULL) {
+        fclose(f);
+        fprintf(stderr, "Failed: out of memory\n");
+        return 1;
+    }
+    ret = tx_tcp_parse_target(target, ip, &port);
+    if (!ret) {
+        ret = tx_tcp_connect(&tcp, ip, port, 3000);
+    }
+    if (ret) {
+        free(chunk.data);
+        fclose(f);
+        fprintf(stderr, "Failed: connect %s: %s (%d)\n", target, strerror(-ret), ret);
+        return 1;
+    }
+    signal(SIGINT, interrupt_handler);
+    signal(SIGTERM, interrupt_handler);
+    printf("SENDLONG begin width=%u height=%llu chunks=%u rows=%lu to=%s:%u\n",
+           width, (unsigned long long)height, total, rows_arg, ip, port);
+    fflush(stdout);
+    while (done < height) {
+        uint64_t rows = height - done < rows_arg ? height - done : rows_arg;
+
+        if (interrupted) {
+            ret = -ECANCELED;
+            break;
+        }
+        chunk.width = width;
+        chunk.height = (uint32_t)rows;
+        chunk.length = (size_t)rows * width;
+        chunk.block_id = ++index;
+        chunk.packets = 1;
+        if (fread(chunk.data, 1, chunk.length, f) != chunk.length) {
+            ret = -EIO;
+            break;
+        }
+        ret = tx_tcp_send_frame(&tcp, &chunk, SEND_LONG_TIMEOUT_MS);
+        if (ret) {
+            break;
+        }
+        done += rows;
+        printf("SENDLONG chunk=%u/%u lines=%llu\n", index, total, (unsigned long long)done);
+        fflush(stdout);
+    }
+    tx_tcp_close(&tcp);
+    free(chunk.data);
+    fclose(f);
+    if (ret) {
+        fprintf(stderr, "Failed: send-long stopped at chunk %u/%u: %s (%d)\n", index, total, strerror(-ret), ret);
+        return 1;
+    }
+    printf("Sent long: %u x %llu, %llu bytes in %u chunks to %s:%u\n", width,
+           (unsigned long long)height, (unsigned long long)height * width, total, ip, port);
+    return 0;
 }
 
 /* ==== 相机命令（GenCP over Camera Link 串口，docs/interfaces/I7）==================
@@ -1043,6 +1156,9 @@ int main(int argc, char **argv)
     }
     if (!strcmp(argv[1], "send")) {
         return send_main(argc, argv);
+    }
+    if (!strcmp(argv[1], "send-long")) {
+        return send_long_main(argc, argv);
     }
     if (!strcmp(argv[1], "camera-probe")) {
         return camera_probe_main(argc, argv);

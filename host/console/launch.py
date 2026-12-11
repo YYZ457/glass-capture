@@ -10,7 +10,7 @@ from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
 url = 'http://127.0.0.1:8767/'
-VERSION = '0.4'
+VERSION = '1.2'   # 必须等于 server.py 的 CONSOLE_VERSION，否则永远认不出已启动的服务
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -29,6 +29,11 @@ def existing():
 
 def main():
     global url
+    for stream in (sys.stdout, sys.stderr):   # 非 UTF-8 终端（如 cp1252）打印中文不至于让启动器崩掉
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port', type=int, default=8767)
     parser.add_argument('--no-open', action='store_true')
@@ -68,7 +73,7 @@ def main():
             process = subprocess.Popen([sys.executable, '-X', 'utf8', str(root/'console'/'server.py'), '--port', str(args.port)],
                                        cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-        for _ in range(100):
+        for _ in range(400):            # 首次导入 numpy / PIL 较慢，实测 15 秒不够
             if existing():
                 break
             if process.poll() is not None:
