@@ -1,12 +1,12 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
 #
-# board_session.sh —— 下次上板一条命令跑完 BRINGUP 第 5⅞ 节（测试图 + 调亮）和第 5⁹ 节（DMA 吞吐 + 15 kHz），
+# board_session.sh —— 一条命令跑完测试图、调亮、DMA 吞吐和 15 kHz（中控台「一键上板测试」），
 # 外加检测方案（docs/design/detection_plan.md）要的两样实测：噪声模型（每张实拍图的 PGMNoise 行）和 CPU 处理速度（bench）。
 #
-# 用法（板上，先做过中控台「02 从 SD 加载程序」）：
+# 用法（板上，先做过中控台「加载程序与驱动」）：
 #   sh /tmp/sg3000-board/board_session.sh [--seconds 30] [--exposures "50 90"] [--skip-15k]
-# 或者中控台按钮「S 一键上板测试」（跑完自动把结果包取回电脑）。
+# 或者中控台按钮「一键上板测试」（跑完自动把结果包取回电脑）。
 #
 # 前提：相机、采集卡上电；只接第一根 Camera Link 线；不需要网线。
 #
@@ -155,7 +155,7 @@ if ! run "$STATUS"; then      # sg_status 退出码 1 = 预检没过
 fi
 grep -o 'LineRateHz *[0-9.]*' "$LOG" | tail -n 1 | sed 's/^/        /' | tee -a "$LOG"
 
-# ---- 3. 测试图（第 5⅞ 节第 1 步）-------------------------------------------
+# ---- 3. 测试图-------------------------------------------
 say "-- 3. camera test patterns (coherent DMA)"
 cam TestPattern 3 && shot ramp && ramp_line ramp
 cam TestPattern 2 && shot white && say "        $(last '^PGMFlat')"
@@ -163,7 +163,7 @@ cam TestPattern 1 && shot black && say "        $(last '^PGMFlat')"
 rm -f "$OUT/white.pgm" "$OUT/black.pgm"
 cam TestPattern 0
 
-# ---- 4. 调亮（第 5⅞ 节第 2 步）---------------------------------------------
+# ---- 4. 调亮---------------------------------------------
 say "-- 4. real scene: exposure / gain"
 shot scene-default
 for e in $EXPOSURES; do

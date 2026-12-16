@@ -1,5 +1,5 @@
 glass-capture SD bundle
-source: 1820e4e
-built: 2026-12-11T08:32:02
-files: sg3000-capture, sg3000-stream, sg_status, sg3000-pl, board_session.sh, autostart.sh, sg3000_rx.ko, sg_pl.bit.bin
+source: e379eed
+built: 2026-12-16T03:17:11
+files: sg3000-capture, sg3000-stream, sg_status, sg3000-pl, sg3000-scan, board_session.sh, autostart.sh, sg3000_rx.ko, sg_pl.bit.bin
 copy this whole folder to the root of the SD card's first (FAT) partition.
