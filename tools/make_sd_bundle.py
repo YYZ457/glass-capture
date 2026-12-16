@@ -21,7 +21,7 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-PROGRAMS = ("sg3000-capture", "sg3000-stream", "sg_status", "sg3000-pl")
+PROGRAMS = ("sg3000-capture", "sg3000-stream", "sg_status", "sg3000-pl", "sg3000-scan")
 # PL 比特流（fpga/sg_pl 生成，约 26 MB，不进 git）。不给 --bit 时用默认构建目录里的；都没有就保留输出目录里已有的。
 BIT_NAME = "sg_pl.bit.bin"
 BIT_DEFAULT = Path("D:/SG3000_Captures/fpga_build/out") / BIT_NAME

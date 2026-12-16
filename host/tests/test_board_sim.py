@@ -179,7 +179,7 @@ def test_card_xml_fetched(board):
 
 
 def test_prepare_accepts_crlf_checksums(board):
-    """Windows 检出（core.autocrlf=true）会把 SHA256SUMS 变成 CRLF，「从 SD 加载程序」仍要通过。"""
+    """Windows 检出（core.autocrlf=true）会把 SHA256SUMS 变成 CRLF，「加载程序与驱动」仍要通过。"""
     console, tmp = board
     sums = tmp / "sd" / "glass-capture" / "SHA256SUMS"
     sums.write_bytes(sums.read_bytes().replace(b"\n", b"\r\n"))
@@ -383,7 +383,7 @@ def _use_sim_tool(tmp, monkeypatch):
 
 
 def test_camera_page_snapshot_live_driver_bench(board, monkeypatch):
-    """中控台 1.0 新增的动作：相机参数总览、一键单线模式、平场校正命令、采一帧 / 实时调试、驱动切换、CPU 基准。"""
+    """中控台 1.0 新增的动作：相机参数总览、一键单线模式、平场校正命令、采一帧 / 实时预览、驱动加载、CPU 基准。"""
     console, tmp = board
     _use_sim_tool(tmp, monkeypatch)
 
@@ -452,12 +452,10 @@ def test_camera_page_snapshot_live_driver_bench(board, monkeypatch):
     with pytest.raises(ValueError):
         console.start("live", {"count": -1})
 
-    job = run(console, "driver", {"dma_fast": True})
-    assert job["status"] == "success" and "快速模式" in job["message"] and console.driver["dma_fast"] == "Y", job
-    job = run(console, "driver", {"dma_fast": False})
-    assert job["status"] == "success" and console.driver["dma_fast"] == "N", job
     with pytest.raises(ValueError):
-        console.start("driver", {"dma_fast": "yes"})
+        console.start("driver", {"dma_fast": True})                              # 1.3 起不让选 DMA 模式
+    console._load_driver_once()                                                  # 参数不对（dma_fast=N）：按固定参数重新加载
+    assert console.driver["cam_serial"] == "Y" and console.driver["dma_fast"] == "Y"
 
     job = run(console, "bench")
     assert job["status"] == "success", job

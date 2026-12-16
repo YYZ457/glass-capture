@@ -179,6 +179,7 @@ class WrapCheckTests(unittest.TestCase):
     def make(self, wrapped_mismatch, pattern=3, with_wrap=True):
         c = transport.Console(tempfile.mkdtemp(), FakeSerial)
         c.camera = {'params': {'LineRate': {'value': 10000.0}, 'TestPattern': {'raw': pattern}}}
+        c.checks['caps'] = dict(stream='sg3000-stream 0.2 ABI 1', stream_opts=['--wrap-check'])   # 加载程序时读过一次
         lines = ['WRAPCHECK kind=baseline block=2 prev=1 bytes=3276800 mismatched=0 mad=0.0000 src=0x00320000']
         if with_wrap:
             lines += [f'WRAPCHECK kind=wrapped block=1311 prev=1310 bytes=3276800 mismatched={wrapped_mismatch} mad=0.0000 src=0xffdc0000',
@@ -318,13 +319,14 @@ class UpdateSdTests(unittest.TestCase):
                     fetched['__secret_status'] = getattr(e, 'code', str(e))
             return 0, ''
         c.exchange = exchange
-        c._prepare = lambda: '已从 SD 卡校验并加载新程序。'
+        c._prepare = lambda force=False: '已从 SD 卡校验并加载新程序。' if force else '没有重拷'   # 更新完必须强制重拷
         return c, sent, fetched
 
     def test_update_flow_order_and_whitelist(self):
         c, sent, fetched = self.console()
         msg = c._update_sd()
         self.assertIn('glass-capture.prev', msg)
+        self.assertIn('已从 SD 卡校验并加载新程序', msg)
         self.assertEqual(fetched['sg3000-stream'], (self.bundle / 'sg3000-stream').read_bytes())
         self.assertIn('SHA256SUMS', fetched)
         self.assertEqual(fetched['__secret_status'], 404)          # 白名单外的文件不给

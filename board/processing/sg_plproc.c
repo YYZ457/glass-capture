@@ -26,6 +26,7 @@ struct plproc {
     struct sg_particle *done;
     uint32_t done_cap;
     struct sg_candidate *items;
+    struct sg_particle *full;           /* 和 items 一一对应的完整颗粒（结果文件用） */
     uint32_t count, flags;
     uint8_t carry[3 * W], last[3 * W], tmp[3 * W];
     int ncarry, started, pl_reset, have_last;
@@ -81,6 +82,7 @@ static void to_candidates(struct plproc *pp, uint32_t nd, uint64_t first_line)
     for (uint32_t i = 0; i < nd && i < pp->done_cap; ++i) {
         const struct sg_particle *q = &pp->done[i];
         if (pp->count >= pp->p.max_candidates) { pp->flags |= SG_CAND_FLAG_TRUNCATED; continue; }
+        pp->full[pp->count] = *q;
         struct sg_candidate *c = &pp->items[pp->count++];
         c->x0 = q->x0;
         c->x1 = q->x1;
@@ -238,6 +240,7 @@ static void pl_close(void *context)
     free(pp->words);
     free(pp->done);
     free(pp->items);
+    free(pp->full);
     free(pp);
 }
 
@@ -256,7 +259,8 @@ int sg_plproc_open(struct sg_processor *p, const struct sg_plproc_params *params
     pp->words = malloc((size_t)WORD_CAP * 4);
     pp->done = malloc((size_t)pp->done_cap * sizeof *pp->done);
     pp->items = malloc((size_t)params->max_candidates * sizeof *pp->items);
-    if (!pp->words || !pp->done || !pp->items || sg_particles_open(&pp->ps, params->bin, 1u << 20)) {
+    pp->full = malloc((size_t)params->max_candidates * sizeof *pp->full);
+    if (!pp->words || !pp->done || !pp->items || !pp->full || sg_particles_open(&pp->ps, params->bin, 1u << 20)) {
         pl_close(pp);
         return -ENOMEM;
     }
@@ -290,4 +294,30 @@ int sg_plproc_last(const struct sg_processor *p, const struct sg_candidate **c, 
     *count = pp->count;
     *flags = pp->flags;
     return 0;
+}
+
+int sg_plproc_last_particles(const struct sg_processor *p, const struct sg_particle **q, uint32_t *count, uint32_t *flags)
+{
+    if (!sg_plproc_is(p) || !q || !count || !flags) return -EINVAL;
+    const struct plproc *pp = p->context;
+    *q = pp->full;
+    *count = pp->count;
+    *flags = pp->flags;
+    return 0;
+}
+
+int sg_plproc_flush(struct sg_processor *p)
+{
+    if (!sg_plproc_is(p)) return -EINVAL;
+    struct plproc *pp = p->context;
+    uint32_t nd = 0;
+    pp->count = 0;
+    pp->flags = SG_CAND_FLAG_SIGNED_ROWS;
+    pp->have_gb = 0;
+    if (!pp->started) return 0;
+    int ret = sg_particles_flush(pp->ps, pp->done, pp->done_cap, &nd);
+    to_candidates(pp, nd, 0);
+    pp->st.particles += pp->count;
+    pp->started = 0;
+    return ret;
 }

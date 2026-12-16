@@ -1,8 +1,12 @@
 """Offline tests only. Simulated serial device; no physical COM port opened."""
+import hashlib
 import importlib.util
 import json
+import os
 import queue
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -14,6 +18,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'console'))
+import transport
 from transport import Console
 import server
 
@@ -58,6 +63,23 @@ class FakeSerial:
                 else:
                     body = 'DDRInitialStatus=2, CameraLinkPixelClocks=0x00000000, CL=0, Color=0, Depth=0\nFailed: Link has been severed (-67)\n'
                     rc = 1
+            elif 'VER_CAPTURE=' in wire:          # 加载程序时一次读全版本和选项
+                opts = '--help --seconds' if self.mode == 'old-stream' else '--focus-rows --help --processor --results --save-pgm --seconds --wrap-check'
+                body = ('VER_CAPTURE=sg3000-capture 1.0 ABI 1\nVER_STREAM=sg3000-stream 0.2 ABI 1\nVER_PL=sg3000-pl 0.2\nVER_SCAN=sg3000-scan 0.1\n'
+                        f'OPT_STREAM={opts}\nOPT_CAPTURE=bench camera-set send-long\nHAVE_BIT\n')
+            elif 'BOARD_FILES_OK' in wire:        # 板上已有程序？（开机自启拷过）
+                if self.mode == 'autostarted':
+                    body = 'started=4.1\nprograms=copied\ndriver=loaded\ndma=fast\npl=loaded\nserver=started\nresult=done\nfinished=9.8\nBOARD_FILES_OK\n'
+                elif self.mode == 'bad-hash':
+                    body, rc = 'sg3000-capture: FAILED\n', 1
+            elif 'DRIVER_KEPT' in wire:           # 驱动只加载一次
+                kept = self.mode == 'autostarted'
+                how = 'coherent DMA, 65536' if self.mode == 'dma-fallback' else 'fast cached DMA, 1048576'
+                body = ('DRIVER_KEPT\n' if kept else 'DRIVER_LOADED\n') + 'CAM_SERIAL=Y\nDMA_FAST=Y\n' \
+                       f'ready at /dev/sg3000_rx_0000:01:00.0 (experimental, {how}-byte transfers)\n'
+            elif 'PENDING' in wire:               # 板上内存盘里有没有留着的扫描
+                if self.mode == 'board-scan':
+                    body = 'PENDING /tmp/sg3000-scan/glass-20261216-090000.pgm 655360027  16384        40000 RESULTS\n'
             elif 'capture --timeout' in wire:
                 body = 'DDRInitialStatus=0, CameraLinkPixelClocks=0x00000001, CL=0, Color=0, Depth=8\nSaved complete Mono8 frame: 16 x 8, 128 bytes, block 1, 1 packets: /tmp/fake.pgm\n'
             elif wire.count('version') and ('capture version' in wire or 'stream --version' in wire):
@@ -85,17 +107,23 @@ class FakeSerial:
                 elif self.mode == 'initramfs':
                     body = 'TMP_DF=0\nMEM_AVAIL=3800000\n'
                 else:
-                    body = 'TMP_DF=2097152\nMEM_AVAIL=3800000\n'
+                    body = 'TMP_DF=2097152\nMEM_AVAIL=3800000\nMOUNTED=0\nFILES=0\n'
             elif 'df -k /mnt/sg3000-console' in wire:
                 body = '16777216\n'
+            elif 'STATFS' in wire:
+                body = 'STATFS 4096 800000\n'
             elif '--save-pgm' in wire:
                 m = re.search(r'--save-pgm (\S+)', wire)
                 path = m.group(1) if m else '/tmp/short.pgm'
+                proc = 'pl' if '--processor pl' in wire else 'stats'
                 disc = '1' if self.mode == 'bad-continuity' else '0'
-                started = 'SGJSON {"schema":1,"event":"started","source":"hardware","processor":"stats","queue_depth":3,"max_frame_bytes":"50331648","continuity_verified":false}'
+                started = f'SGJSON {{"schema":1,"event":"started","source":"hardware","processor":"{proc}","queue_depth":4,"max_frame_bytes":"50331648","continuity_verified":false}}'
+                progress = 'SGSCAN {"event":"progress","rows":4000,"blocks":2,"particles":17,"dark":15,"bright":2,"truncated_blocks":0}'
                 saved = f'SAVED_PGM width=16384 height=10000 bytes=163840027 path={path}'
-                ended = f'SGJSON {{"schema":1,"event":"ended","source":"hardware","processor":"stats","error":0,"source_error":0,"processing_error":0,"output_error":0,"stop_error":0,"cancelled":false,"received":"5","processed":"5","bytes":"163840000","id_discontinuities":"{disc}","queue_full_events":"0","queue_peak":1,"elapsed_ms":"1000"}}'
-                body = f'{started}\n{saved}\n{ended}\n' if disc == '0' else f'{started}\n{ended}\n'
+                summary = ('SGSCAN {"event":"summary","prefix":"x","rows":10000,"blocks":5,"particles":42,"dark":40,"bright":2,'
+                           '"inside":30,"near_edge":4,"outside":8,"unknown":0,"glass_final":true,"truncated_blocks":0}') if proc == 'pl' else ''
+                ended = f'SGJSON {{"schema":1,"event":"ended","source":"hardware","processor":"{proc}","error":0,"source_error":0,"processing_error":0,"output_error":0,"stop_error":0,"cancelled":false,"received":"5","processed":"5","bytes":"163840000","id_discontinuities":"{disc}","queue_full_events":"0","queue_peak":1,"elapsed_ms":"1000"}}'
+                body = f'{started}\n{progress}\n{saved}\n{summary}\n{ended}\n' if disc == '0' else f'{started}\n{ended}\n'
             elif 'sha256sum' in wire and self.mode == 'bad-hash':
                 body, rc = 'sg3000-capture: FAILED\n', 1
             elif 'ls -t /tmp/sg3000-console/*.pgm' in wire:
@@ -175,6 +203,79 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn('fi && test -e', commands)
         self.assertIn('sg3000-capture version', commands)
         self.assertNotIn('dd if=', commands)          # D003：不再给二进制打补丁
+
+    def test_prepare_loads_driver_once_with_fast_dma_and_caches_versions(self):
+        self.connect(); self.job('probe')
+        self.assertEqual(self.job('prepare')['status'], 'success')
+        commands = '\n'.join(self.c.port.commands)
+        self.assertIn('insmod $k cam_serial=1 dma_fast=1', commands)
+        self.assertEqual(commands.count('VER_CAPTURE='), 1)
+        self.assertEqual(self.c.driver['mode'], 'fast')
+        self.assertEqual(self.c.driver['max_transfer'], 1 << 20)
+        self.assertIn('快速', self.c.driver['text'])
+        self.assertIn('--results', self.c.checks['caps']['stream_opts'])
+        # 之后的操作不再逐个查版本
+        self.c.port.commands.clear()
+        self.c._prepare_stream()
+        self.assertFalse(any('--version' in c or '--help' in c for c in self.c.port.commands))
+
+    def test_prepare_after_autostart_skips_sd_and_keeps_driver(self):
+        self.connect(); self.job('probe'); self.c.port.mode = 'autostarted'
+        self.assertEqual(self.job('prepare')['status'], 'success')
+        commands = '\n'.join(self.c.port.commands)
+        self.assertNotIn('mount -t vfat', commands)              # 开机自启已拷过、核对一致：不碰 SD 卡
+        self.assertFalse(self.c.driver['loaded_now'])           # 已按 cam_serial=1 dma_fast=1 加载：沿用，不重载
+        self.assertIn('沿用', self.c.job['message'])
+        self.assertEqual(self.c.pl['autostart']['this_boot']['server'], 'started')
+        self.assertTrue(self.c.pl['loaded'])
+
+    def test_dma_fallback_is_reported_not_hidden(self):
+        self.connect(); self.job('probe'); self.c.port.mode = 'dma-fallback'
+        self.assertEqual(self.job('prepare')['status'], 'success')
+        self.assertEqual(self.c.driver['mode'], 'coherent')
+        self.assertIn('退回 64 KiB', self.c.driver['text'])
+
+    def test_driver_mode_switch_is_gone(self):
+        self.connect(); self.job('probe')
+        with self.assertRaises(ValueError):
+            self.c.start('driver', {'dma_fast': False})
+
+    def test_prepare_finds_scan_left_on_board(self):
+        self.connect(); self.job('probe'); self.c.port.mode = 'board-scan'
+        self.assertEqual(self.job('prepare')['status'], 'success')
+        self.assertEqual(self.c.scan['name'], 'glass-20261216-090000')
+        self.assertTrue(self.c.scan['has_results'])
+        self.assertEqual(self.c.scan['height'], 40000)
+
+    def test_board_scan_detects_while_recording_and_keeps_raw_on_board(self):
+        self.connect(); self.job('probe'); self.job('prepare')
+        self.c.pl = dict(loaded=True)
+        self.c.start('scan', {'seconds': 5})                     # 默认：原图留在板上，只传结果
+        deadline = time.monotonic() + 4
+        while self.c.busy and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertEqual(self.c.job['status'], 'success', self.c.job['message'])
+        cmd = next(c for c in self.c.port.commands if '--save-pgm' in c)
+        self.assertIn('--processor pl', cmd)
+        self.assertIn('--results /tmp/sg3000-scan/glass-', cmd)
+        sc = self.c.scan
+        self.assertEqual(sc['phase'], 'done')                    # 没配网口：只有计数
+        self.assertTrue(sc['board_path'].startswith('/tmp/sg3000-scan/glass-'))
+        self.assertEqual(sc['results']['inside'], 30)
+        self.assertIn('板内 30', self.c.job['message'])
+        self.assertIn('取回结果', self.c.job['message'])
+        # 板上还留着原图：不确认就不开始新的一片
+        self.c.port.mode = 'board-scan'
+        self.c.start('scan', {'seconds': 5})
+        deadline = time.monotonic() + 4
+        while self.c.busy and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertEqual(self.c.job['status'], 'error')
+        self.assertIn('上一片', self.c.job['message'])
+        self.assertFalse(any('rm -f /tmp/sg3000-scan/glass-20261216-090000.pgm' in c for c in self.c.port.commands))
+        for bad in [{'storage': 'cloud'}, {'replace': 'yes'}, {'storage': 'pc'}]:
+            with self.assertRaises(ValueError):
+                self.c.start('scan', bad)
 
     def test_prepare_hash_failure_still_unmounts_and_never_loads(self):
         self.connect(); self.job('probe'); self.c.port.mode = 'bad-hash'
@@ -314,6 +415,7 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(run_live({'count': 2})['status'], 'error')
 
         self.c.port.mode = 'ok'
+        self.c.checks.pop('caps', None)          # 换了新程序后要重新「加载程序与驱动」，版本缓存随之作废
         self.c.port.commands.clear()
         job = run_live({'count': 2})
         self.assertEqual(job['status'], 'success')
@@ -331,6 +433,59 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(self.c.live['bits']['seen'], 255)
         self.assertEqual(self.c.last_frame['height'], 200)
         self.assertEqual(self.c.last_frame['size_bytes'], 3276800)
+
+
+def git_sh():
+    git = shutil.which('git')
+    for path in ([Path(git).resolve().parents[k] / 'bin' / 'sh.exe' for k in (1, 2)] if git and os.name == 'nt' else []) + [Path('/bin/sh')]:
+        if path.is_file():
+            return str(path)
+    return None
+
+
+@unittest.skipUnless(git_sh(), '没有 sh')
+class CopyFromSdShellTests(unittest.TestCase):
+    """用真的 sh 跑拷程序那条命令（挂载用替身）：FakeSerial 只看得到命令文字，看不出 shell 逻辑写错。"""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        root = Path(self.temp.name).resolve()
+        self.sd, self.board = root / 'sd' / 'glass-capture', root / 'board'
+        self.sd.mkdir(parents=True); self.board.mkdir()
+        names = [n for n in transport.BOARD_FILES]
+        for n in names:
+            (self.sd / n).write_bytes(b'#!/bin/sh\necho new\n')
+        (self.sd / 'SHA256SUMS').write_text(''.join(f'{hashlib.sha256((self.sd / n).read_bytes()).hexdigest()}  {n}\n' for n in names))
+        self.saved = {k: getattr(transport, k) for k in ('BOARD_DIR', 'SD_MOUNT', 'SD_BUNDLE', 'APP')}
+        transport.BOARD_DIR, transport.SD_MOUNT = self.board.as_posix(), (root / 'sd').as_posix()
+        transport.SD_BUNDLE, transport.APP = self.sd.as_posix(), self.board.as_posix() + '/sg3000-capture'
+        self.c = Console(root / 'runtime')
+
+        def exchange(cmd, timeout=12, allow_cancel=False):
+            if 'mount' in cmd:
+                return 0, ''
+            r = subprocess.run([git_sh(), '-c', cmd.replace(' /run ', ' ').replace('$(pidof sg3000-scan)', '$(false)')],
+                               capture_output=True, text=True)
+            return r.returncode, r.stdout + r.stderr
+        self.c.exchange = exchange
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            setattr(transport, k, v)
+        self.temp.cleanup()
+
+    def test_good_bundle_replaces_old_programs(self):
+        (self.board / 'sg3000-capture').write_bytes(b'#!/bin/sh\necho old\n')
+        self.c._copy_from_sd()
+        for n in (*transport.BOARD_FILES, 'SHA256SUMS'):
+            self.assertEqual((self.board / n).read_bytes(), (self.sd / n).read_bytes(), n)
+
+    def test_bad_hash_fails_even_when_old_programs_are_on_board(self):
+        (self.board / 'sg3000-capture').write_bytes(b'#!/bin/sh\necho old\n')
+        (self.sd / 'sg3000-stream').write_bytes(b'corrupted')
+        with self.assertRaises(RuntimeError):
+            self.c._copy_from_sd()
+        self.assertEqual((self.board / 'sg3000-capture').read_bytes(), b'#!/bin/sh\necho old\n')   # 一个都没动
 
 
 class HTTPTests(unittest.TestCase):

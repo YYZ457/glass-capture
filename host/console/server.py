@@ -55,7 +55,7 @@ FILES = {
 }
 
 
-CONSOLE_VERSION = '1.2'   # launch.py 用它判断已启动的是不是同一版服务，两处必须一致
+CONSOLE_VERSION = '1.3'   # launch.py 用它判断已启动的是不是同一版服务，两处必须一致
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
@@ -127,9 +127,26 @@ class Handler(BaseHTTPRequestHandler):
             elif parsed.path == '/api/scan/overview':
                 self.send(200, scanlib.overview_png(SCAN_DIR, query.get('name', [''])[0], query.get('kind', ['mean'])[0]), 'image/png')
             elif parsed.path == '/api/scan/roi':
-                png = scanlib.roi(SCAN_DIR, query.get('name', [''])[0], *(int(query.get(k, ['0'])[0]) for k in ('x0', 'y0')),
-                                  *(int(query.get(k, ['1024'])[0]) for k in ('w', 'h')))[0]
+                # 原图在电脑上就读本地；只在板上（默认）就经板上结果接口请求那一块（I8）
+                name = scanlib.check_name(query.get('name', [''])[0])
+                x0, y0 = (int(query.get(k, ['0'])[0]) for k in ('x0', 'y0'))
+                w, h = (int(query.get(k, ['1024'])[0]) for k in ('w', 'h'))
+                step, kind = int(query.get('step', ['1'])[0]), query.get('kind', ['mean'])[0]
+                if scanlib.has_pgm(SCAN_DIR, name):
+                    png = scanlib.roi(SCAN_DIR, name, x0, y0, w, h, step, kind)[0]
+                else:
+                    if w // max(step, 1) > scanlib.MAX_ROI_W or h // max(step, 1) > scanlib.MAX_ROI_H:
+                        raise ValueError('区域太大：加大 step。')
+                    png = self.server.console.board_roi_png(name, x0, y0, w, h, step, kind)
                 self.send(200, png, 'image/png')
+            elif parsed.path == '/api/scan/particles':
+                self.send(200, scanlib.particles_view(SCAN_DIR, scanlib.check_name(query.get('name', [''])[0])))
+            elif parsed.path == '/api/scan/crop':
+                name, pid = scanlib.check_name(query.get('name', [''])[0]), int(query.get('id', ['-1'])[0])
+                if pid < 0:
+                    raise ValueError('颗粒序号不对。')
+                cached = scanlib.crop_png(SCAN_DIR, name, pid)
+                self.send(200, cached[0] if cached else self.server.console.board_crop_png(name, pid, 64), 'image/png')
             elif parsed.path == '/api/scan/candidates':
                 self.send(200, scanlib.candidates(SCAN_DIR, query.get('name', [''])[0]) or {'count': None})
             elif parsed.path == '/api/ports':

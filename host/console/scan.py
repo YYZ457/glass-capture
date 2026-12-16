@@ -7,10 +7,15 @@
     在缩小 64 倍后仍然看得见（平均池化会把 6 px 的颗粒冲淡到几乎看不出）。
 
 文件布局（SCAN_DIR = 采集目录/scans）：
-  glass-YYYYmmdd-HHMMSS.pgm          原图（头 "P5\\n<w> <h>\\n255\\n"）
+  glass-YYYYmmdd-HHMMSS.pgm          原图（头 "P5\\n<w> <h>\\n255\\n"）——只有选了「整张传到电脑」才有
   glass-...-ov-mean.png / -ov-min.png / -ov-max.png   8×8 池化缩略图
   glass-....json                     元数据（宽高、行频、录制统计）
-  glass-...-cands.json               候选检测结果（参数、候选、每块是否截断）
+  glass-...-cands.json               电脑端候选检测结果（第一版算法，论文对比用）
+板上检测（默认，原图留在板上，见 docs/interfaces/I8_board_results.md）取回的结果：
+  glass-....result.json              汇总（板内 / 靠边 / 板外计数、每块玻璃范围）+ 元数据 + 小图索引
+  glass-...-particles.bin            颗粒表（SGPART01：64 字节头 + 每颗 48 字节，板上原样）
+  glass-...-p16-min.png / -mean / -max   板上算的 16×16 池化预览
+  glass-...-crops.bin                缺陷周围的原分辨率小图（像素首尾相接，位置见 result.json 的 crops.index）
 """
 from __future__ import annotations
 
@@ -30,7 +35,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from detect.candidates import find_candidates   # noqa: E402  与板上 sg_candidates.c 同一算法
 
 FACTOR = 8
+RESULT_FACTOR = 16            # 板上预览：长宽各缩 16 倍
 NAME = re.compile(r'glass-\d{8}-\d{6}(?:-\d+)?\Z')
+# 板上颗粒表一条记录（sg_scanres.h，48 字节小端）
+PARTICLE = np.dtype([('x0', '<u4'), ('x1', '<u4'), ('y0', '<u4'), ('y1', '<u4'), ('cx', '<f4'), ('cy', '<f4'),
+                     ('area', '<u4'), ('peak', '<f4'), ('blocked_px', '<f4'), ('background', '<f4'),
+                     ('polarity', 'u1'), ('glass', 'u1'), ('flags', '<u2'), ('block', '<u4')])
+assert PARTICLE.itemsize == 48
+GLASS_NAMES = {0: 'outside', 1: 'near_edge', 2: 'inside', 255: 'unknown'}
 OVERVIEW_KINDS = ('mean', 'min', 'max')
 DETECT_ROWS = 2000           # 和板上默认块高一致：逐块用本块逐列均值做背景
 MAX_ROI_W, MAX_ROI_H = 4096, 2048
@@ -39,7 +51,7 @@ MAX_ROI_W, MAX_ROI_H = 4096, 2048
 def new_name(directory: Path) -> str:
     base = 'glass-' + datetime.now().strftime('%Y%m%d-%H%M%S')
     name, k = base, 1
-    while (directory / (name + '.pgm')).exists() or (directory / (name + '.pgm.partial')).exists():
+    while any((directory / (name + suffix)).exists() for suffix in ('.pgm', '.pgm.partial', '.result.json')):
         k += 1
         name = f'{base}-{k}'
     return name
@@ -221,11 +233,22 @@ def read_meta(directory: Path, name: str) -> dict:
         return {}
 
 
+def read_result(directory: Path, name: str) -> dict:
+    path = Path(directory) / (check_name(name) + '.result.json')
+    if not path.exists():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding='utf-8'))
+    except ValueError:
+        return {}
+
+
 def list_scans(directory: Path):
-    out = []
+    """电脑上的扫描：整张原图（.pgm）和 / 或板上检测结果（.result.json）。factor = 缩略图缩小倍数。"""
+    out = {}
     if not Path(directory).is_dir():
-        return out
-    for p in sorted(Path(directory).glob('glass-*.pgm'), key=lambda x: x.stat().st_mtime, reverse=True):
+        return []
+    for p in Path(directory).glob('glass-*.pgm'):
         name = p.stem
         if not NAME.fullmatch(name):
             continue
@@ -236,11 +259,30 @@ def list_scans(directory: Path):
                 meta = json.loads(mp.read_text(encoding='utf-8'))
             except ValueError:
                 meta = {}
-        cands = p.with_name(name + '-cands.json')
-        out.append(dict(name=name, bytes=p.stat().st_size, time=datetime.fromtimestamp(p.stat().st_mtime).isoformat(timespec='seconds'),
-                        width=meta.get('width'), height=meta.get('height'), line_rate=meta.get('line_rate'),
-                        has_candidates=cands.exists(), has_calib=p.with_name(name + '-calib.json').exists()))
-    return out
+        out[name] = dict(name=name, bytes=p.stat().st_size, mtime=p.stat().st_mtime, width=meta.get('width'), height=meta.get('height'),
+                         line_rate=meta.get('line_rate'), has_pgm=True, factor=FACTOR,
+                         has_candidates=p.with_name(name + '-cands.json').exists(), has_calib=p.with_name(name + '-calib.json').exists())
+    for p in Path(directory).glob('glass-*.result.json'):
+        name = p.name[:-len('.result.json')]
+        if not NAME.fullmatch(name):
+            continue
+        try:
+            doc = json.loads(p.read_text(encoding='utf-8'))
+        except ValueError:
+            continue
+        meta, summ = doc.get('meta') or {}, doc.get('summary') or {}
+        item = out.setdefault(name, dict(name=name, bytes=None, mtime=p.stat().st_mtime, width=meta.get('width'), height=meta.get('height'),
+                                          line_rate=meta.get('line_rate'), has_pgm=False, factor=RESULT_FACTOR,
+                                          has_candidates=False, has_calib=False))
+        item.update(has_result=True, particles=summ.get('particles'),
+                    counts={k: summ.get(k) for k in ('inside', 'near_edge', 'outside', 'unknown', 'dark', 'bright')},
+                    width=item['width'] or meta.get('width'), height=item['height'] or meta.get('height'),
+                    line_rate=item['line_rate'] or meta.get('line_rate'))
+    items = sorted(out.values(), key=lambda x: x['mtime'], reverse=True)
+    for x in items:
+        x['time'] = datetime.fromtimestamp(x.pop('mtime')).isoformat(timespec='seconds')
+        x.setdefault('has_result', False)
+    return items
 
 
 def ensure_overviews(directory: Path, name: str):
@@ -260,31 +302,187 @@ def ensure_overviews(directory: Path, name: str):
 
 
 def overview_png(directory: Path, name: str, kind: str) -> bytes:
+    """整张原图在电脑上：8×8 缩略图；只有板上检测结果：板上算的 16×16 预览。"""
     name = check_name(name)
     if kind not in OVERVIEW_KINDS:
         raise ValueError('缩略图类型只能是 mean / min / max。')
-    ensure_overviews(directory, name)
-    return (Path(directory) / f'{name}-ov-{kind}.png').read_bytes()
+    if (Path(directory) / (name + '.pgm')).exists():
+        ensure_overviews(directory, name)
+        return (Path(directory) / f'{name}-ov-{kind}.png').read_bytes()
+    path = Path(directory) / f'{name}-p{RESULT_FACTOR}-{kind}.png'
+    if not path.exists():
+        raise ValueError('这片在电脑上既没有原图也没有板上预览。')
+    return path.read_bytes()
 
 
-def roi(directory: Path, name: str, x0: int, y0: int, width: int, height: int):
-    """读原图一块（不缩放），返回 (PNG 字节, 实际 x0, y0, w, h)。"""
-    from PIL import Image
+def has_pgm(directory: Path, name: str) -> bool:
+    return (Path(directory) / (check_name(name) + '.pgm')).exists()
+
+
+def roi(directory: Path, name: str, x0: int, y0: int, width: int, height: int, step: int = 1, kind: str = 'mean'):
+    """读原图一块，返回 (PNG 字节, 实际 x0, y0, w, h)。step = 1 不缩放；step > 1 按 kind 每 step×step 池化
+    （框选大区域时用，最暗池化让小暗点缩小后仍看得见）。输出最多 4096 × 2048。"""
     name = check_name(name)
+    step = int(step)
+    if not 1 <= step <= 256 or kind not in OVERVIEW_KINDS:
+        raise ValueError('step 1..256，kind 只能是 min / mean / max。')
     path = Path(directory) / (name + '.pgm')
     w, h, off = read_header(path)
-    width = max(16, min(MAX_ROI_W, int(width), w))
-    height = max(16, min(MAX_ROI_H, int(height), h))
+    width = max(16, min(MAX_ROI_W * step, int(width), w)) // step * step
+    height = max(16, min(MAX_ROI_H * step, int(height), h)) // step * step
     x0 = max(0, min(int(x0), w - width))
     y0 = max(0, min(int(y0), h - height))
-    out = np.empty((height, width), np.uint8)
+    out = np.empty((height // step, width // step), np.uint8)
     with open(path, 'rb') as f:
-        for i in range(height):
-            f.seek(off + (y0 + i) * w + x0)
-            out[i] = np.frombuffer(f.read(width), np.uint8)
+        for i in range(height // step):
+            rows = np.empty((step, width), np.uint8)
+            for k in range(step):
+                f.seek(off + (y0 + i * step + k) * w + x0)
+                rows[k] = np.frombuffer(f.read(width), np.uint8)
+            out[i] = rows[0] if step == 1 else pool(rows.reshape(step, width // step, step), kind, axis=(0, 2))
+    return png_bytes(out), x0, y0, width, height
+
+
+def pool(a, kind, axis):
+    if kind == 'min':
+        return a.min(axis=axis)
+    if kind == 'max':
+        return a.max(axis=axis)
+    n = int(np.prod([a.shape[i] for i in axis]))
+    return ((a.sum(axis=axis, dtype=np.uint32) + n // 2) // n).astype(np.uint8)
+
+
+def png_bytes(img: np.ndarray) -> bytes:
+    from PIL import Image
     buf = io.BytesIO()
-    Image.fromarray(out, 'L').save(buf, format='PNG', compress_level=1)
-    return buf.getvalue(), x0, y0, width, height
+    Image.fromarray(np.ascontiguousarray(img, dtype=np.uint8), 'L').save(buf, format='PNG', compress_level=1)
+    return buf.getvalue()
+
+
+# ---------------------------------------------------------------- 板上检测结果（I8）
+
+def parse_pgm(data: bytes) -> np.ndarray:
+    m = re.match(rb'P5\s+(\d+)\s+(\d+)\s+255\s', data)
+    if not m:
+        raise ValueError('板上回的不是 8 位 P5 PGM。')
+    w, h = int(m.group(1)), int(m.group(2))
+    if len(data) != m.end() + w * h:
+        raise ValueError(f'板上回的 PGM 不完整：{w} × {h}，{len(data)} 字节。')
+    return np.frombuffer(data, np.uint8, offset=m.end()).reshape(h, w)
+
+
+def parse_particles(data: bytes) -> np.ndarray:
+    """SGPART01 颗粒表 → numpy 结构数组（字段见 PARTICLE）。头不对、长度不对都报错。"""
+    if len(data) < 64 or data[:8] != b'SGPART01':
+        raise ValueError('不是板上颗粒表（SGPART01）。')
+    hb, rb, count = np.frombuffer(data, '<u4', 2, 8).tolist() + [int(np.frombuffer(data, '<u8', 1, 16)[0])]
+    if hb != 64 or rb != 48 or len(data) != 64 + 48 * count:
+        raise ValueError(f'颗粒表长度不对：头 {hb}、每条 {rb}、{count} 条，文件 {len(data)} 字节。')
+    return np.frombuffer(data, PARTICLE, count, 64)
+
+
+def particles_header(data: bytes) -> dict:
+    count, = np.frombuffer(data, '<u8', 1, 16)
+    width, bin_, flags, near = np.frombuffer(data, '<u4', 4, 24).tolist()
+    rows, = np.frombuffer(data, '<u8', 1, 40)
+    blocks, = np.frombuffer(data, '<u4', 1, 48)
+    return dict(count=int(count), width=width, bin=bin_, flags=flags, near_columns=near, rows=int(rows), blocks=int(blocks),
+                truncated=bool(flags & 1), glass_final=bool(flags & 2))
+
+
+def crop_order(recs: np.ndarray, n: int) -> list:
+    """先取小图的颗粒：玻璃上的（板内、靠边、没有玻璃范围的）在前，板外的在后；同类按挡光面积从大到小。"""
+    outside = (recs['glass'] == 0).astype(np.int8)
+    order = np.lexsort((-recs['blocked_px'].astype(np.float64), outside))
+    return [int(i) for i in order[:n]]
+
+
+def parse_crops(data: bytes):
+    """SGCROP01 → [(id, x0, y0, w, h, 像素字节)]。"""
+    if len(data) < 16 or data[:8] != b'SGCROP01':
+        raise ValueError('不是板上缺陷小图（SGCROP01）。')
+    count = int(np.frombuffer(data, '<u4', 1, 8)[0])
+    out, off = [], 16
+    for _ in range(count):
+        pid, x0, y0, w, h = np.frombuffer(data, '<u4', 5, off).tolist()
+        off += 20
+        out.append((pid, x0, y0, w, h, data[off:off + w * h]))
+        off += w * h
+    if off != len(data):
+        raise ValueError('缺陷小图数据长度不对。')
+    return out
+
+
+def _write_atomic(path: Path, data: bytes):
+    tmp = path.with_name(path.name + '.partial')
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+
+def save_board_results(directory: Path, name: str, meta: dict, summary: dict, particles: bytes, previews: dict, crop_blobs: list) -> Path:
+    """把从板上取回的结果存进 SCAN_DIR，返回 result.json 的路径。最后才写 result.json（它在 = 这片结果完整）。"""
+    directory = Path(directory)
+    name = check_name(name)
+    directory.mkdir(parents=True, exist_ok=True)
+    parse_particles(particles)
+    _write_atomic(directory / f'{name}-particles.bin', particles)
+    for kind, img in previews.items():
+        _write_atomic(directory / f'{name}-p{RESULT_FACTOR}-{kind}.png', png_bytes(img))
+    index, pixels, off = [], [], 0
+    for blob in crop_blobs:
+        for pid, x0, y0, w, h, px in parse_crops(blob):
+            index.append([pid, x0, y0, w, h, off])
+            pixels.append(px)
+            off += len(px)
+    _write_atomic(directory / f'{name}-crops.bin', b''.join(pixels))
+    doc = dict(schema='scan-result-v1', kind='board', name=name, factor=RESULT_FACTOR, meta=meta, summary=summary,
+               particles=particles_header(particles), crops=dict(file=f'{name}-crops.bin', size=max((e[3] for e in index), default=0), index=index),
+               at=datetime.now().isoformat(timespec='seconds'))
+    path = directory / f'{name}.result.json'
+    _write_atomic(path, json.dumps(doc, ensure_ascii=False).encode('utf-8'))
+    return path
+
+
+def read_particles(directory: Path, name: str) -> np.ndarray:
+    path = Path(directory) / f'{check_name(name)}-particles.bin'
+    if not path.exists():
+        raise ValueError('这片在电脑上没有板上检测结果。')
+    return parse_particles(path.read_bytes())
+
+
+def particles_view(directory: Path, name: str, top: int = 300, max_points: int = 60000) -> dict:
+    """给页面：计数、画在缩略图上的点（太多时均匀抽样）、按挡光面积排的前 top 颗（带有没有缓存小图）。"""
+    doc = read_result(directory, name)
+    if not doc:
+        return dict(count=None)
+    recs = read_particles(directory, name)
+    cached = {int(e[0]) for e in (doc.get('crops') or {}).get('index', [])}
+    step = max(1, -(-len(recs) // max_points))
+    pts = recs[::step]
+    order = np.argsort(-recs['blocked_px'], kind='stable')[:top]
+    rows = [dict(id=int(i), x0=int(recs['x0'][i]), y0=int(recs['y0'][i]), x1=int(recs['x1'][i]), y1=int(recs['y1'][i]),
+                 cx=round(float(recs['cx'][i]), 1), cy=round(float(recs['cy'][i]), 1), area=int(recs['area'][i]),
+                 blocked_px=round(float(recs['blocked_px'][i]), 1), peak=round(float(recs['peak'][i]), 1),
+                 polarity=int(recs['polarity'][i]), glass=GLASS_NAMES.get(int(recs['glass'][i]), 'unknown'),
+                 crop=int(i) in cached) for i in order]
+    return dict(count=int(len(recs)), summary=doc.get('summary') or {}, header=doc.get('particles') or {},
+                factor=doc.get('factor', RESULT_FACTOR), sample_step=step,
+                points=np.stack([np.round(pts['cx']).astype(np.int64), np.round(pts['cy']).astype(np.int64),
+                                 pts['glass'].astype(np.int64)], axis=1).tolist() if len(pts) else [],
+                top=rows, crops_cached=len(cached), crop_size=(doc.get('crops') or {}).get('size'))
+
+
+def crop_png(directory: Path, name: str, pid: int):
+    """缓存里的缺陷小图 → (PNG 字节, x0, y0, w, h)；没缓存返回 None。"""
+    doc = read_result(directory, name)
+    for e in (doc.get('crops') or {}).get('index', []):
+        if int(e[0]) == int(pid):
+            _, x0, y0, w, h, off = (int(v) for v in e)
+            with open(Path(directory) / f'{check_name(name)}-crops.bin', 'rb') as f:
+                f.seek(off)
+                px = np.frombuffer(f.read(w * h), np.uint8).reshape(h, w)
+            return png_bytes(px), x0, y0, w, h
+    return None
 
 
 class Detector:

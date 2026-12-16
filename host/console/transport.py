@@ -34,6 +34,13 @@ APP = BOARD_DIR + '/sg3000-capture'
 STREAM_APP = BOARD_DIR + '/sg3000-stream'
 STATUS_APP = BOARD_DIR + '/sg_status'
 PL_APP = BOARD_DIR + '/sg3000-pl'                # PL 检测核：加载、自检（board/apps/sg_pl_main.c）
+SCAN_APP = BOARD_DIR + '/sg3000-scan'            # 板上扫描结果请求接口（HTTP，board/apps/sg_scan_main.c，I8）
+SCAN_PORT = 8772
+SCAN_VERSION = 'sg3000-scan 0.1'
+SCAN_LOG = '/run/sg3000-scan.log'
+# 板上程序清单：SD 包里有哪个就拷哪个、核对哪个（autostart.sh 用同一份）
+BOARD_FILES = ('sg3000-capture', 'sg3000-stream', 'sg_status', 'sg3000-pl', 'sg3000-scan', 'sg_pl.bit.bin',
+               'sg3000_rx.ko', 'board_session.sh')
 AUTOSTART_STATUS = '/run/sg3000-autostart.status'   # 开机自启脚本（board/scripts/autostart.sh）的结果
 PL_BIT = BOARD_DIR + '/sg_pl.bit.bin'           # fpga/sg_pl 生成的比特流（SD 包里有才会拷）
 PL_VERSION = 'sg3000-pl 0.2'
@@ -333,7 +340,8 @@ class Console:
 
     def start(self, action, options=None):
         if action not in {'probe', 'prepare', 'preflight', 'capture', 'fetch_last', 'save_sd', 'dmesg', 'release', 'prepare_stream', 'stream', 'scan', 'scan_fetch', 'scan_discard', 'replay', 'status', 'network', 'card_xml', 'card_set', 'camera_probe', 'camera_xml', 'camera_regs', 'camera_set', 'board_session',
-                          'camera_get', 'camera_preset', 'snap', 'live', 'driver', 'bench', 'wrap_check', 'update_sd', 'pl_probe', 'pl_load', 'pl_selftest', 'pl_push', 'pl_calib', 'pl_detect', 'pl_replay', 'boot_fetch', 'autostart_install', 'autostart_remove', 'board_reboot'}:
+                          'camera_get', 'camera_preset', 'snap', 'live', 'bench', 'wrap_check', 'update_sd', 'pl_probe', 'pl_load', 'pl_selftest', 'pl_push', 'pl_calib', 'pl_detect', 'pl_replay', 'boot_fetch', 'autostart_install', 'autostart_remove', 'board_reboot',
+                          'scan_results', 'scan_region', 'scan_sd'}:
             raise ValueError('未知操作。')
         with self.lock:
             if action != 'replay' and (not self.connected or not self.shell_ready):
@@ -382,21 +390,19 @@ class Console:
                     raise ValueError('fetch 必须是 true / false，count 必须是 0..10000（0 = 直到点停止）。')
                 self.snap_options = dict(fetch=fetch, count=count)
                 self.live_stop = False
-            if action == 'driver':
-                if type(options.get('dma_fast')) is not bool:
-                    raise ValueError('dma_fast 必须是 true 或 false。')
-                self.driver_options = dict(dma_fast=options['dma_fast'])
             if action == 'scan':
-                storage = options.get('storage', 'pc')
-                if storage not in {'pc', 'sd'}:
-                    raise ValueError('整片扫描的保存位置只能是 pc（经网口传到电脑）或 sd（存 SD 卡）。')
+                storage, replace = options.get('storage', 'board'), options.get('replace', False)
+                if storage not in {'board', 'pc', 'sd'} or type(replace) is not bool:
+                    raise ValueError('整片扫描的原图去向只能是 board（留在板上，只传检测结果）、pc（整张传电脑）或 sd（存 SD 卡）。')
                 if storage == 'pc' and not self.net:
-                    raise ValueError('传到电脑要先「配置网口」；没有网线时改选「存 SD 卡」。')
-                self.scan_options = dict(seconds=seconds, storage=storage)
-            if action in {'scan_fetch', 'scan_discard'} and not self.scan.get('board_path'):
-                raise ValueError('板上没有待传的扫描文件。')
-            if action == 'scan_fetch' and not self.net:
-                raise ValueError('重新传输要先「配置网口」。')
+                    raise ValueError('整张传到电脑要先「配置网口」；没有网线时选「留在板上」或「存 SD 卡」。')
+                self.scan_options = dict(seconds=seconds, storage=storage, replace=replace)
+            if action in {'scan_fetch', 'scan_discard', 'scan_sd', 'scan_results', 'scan_region'} and not self.scan.get('board_path'):
+                raise ValueError('板上没有这片扫描的原图了。')
+            if action in {'scan_fetch', 'scan_results', 'scan_region'} and not self.net:
+                raise ValueError('要先在 设置 → 网络 里「配置并测试」网口。')
+            if action == 'scan_region':
+                self.region_options = self._check_region(options)
             if action in {'stream', 'replay', 'scan'}:
                 self.stream = {'channel': 'recorded-replay' if action == 'replay' else 'board', 'status': 'starting'}
                 self.stream_lines = ''
@@ -417,7 +423,7 @@ class Console:
             with self.lock:
                 self.job.update(status='error', message=str(exc))
                 if action=='stream':self._stream_unknown(str(exc))
-                if action in {'scan', 'scan_fetch'} and self.scan.get('phase') not in {'pending', 'done'}:
+                if action in {'scan', 'scan_fetch', 'scan_results'} and self.scan.get('phase') not in {'pending', 'done'}:
                     self.scan.update(phase='error', error=str(exc))
             self.event('error', str(exc))
         finally:
@@ -442,36 +448,116 @@ class Console:
             raise RuntimeError('板型、内核或 PCIe 身份不匹配；已禁止加载与采集。请查看日志。')
         return '板卡身份检查通过。尚未检查相机信号，也未运行 DMA。'
 
-    def _prepare(self):
-        """从 SD 卡只读拷贝本仓库编译的程序到 /tmp，校验版本，加载驱动。不改任何二进制（D003）。"""
+    def _prepare(self, force=False):
+        """让板上程序和驱动就位，每样只做一次：
+        1. 程序：/tmp/sg3000-board 里已有（开机自启拷过，或本次开机已加载过）且和那里的 SHA256SUMS 对得上，就不再碰 SD 卡；
+           否则 SD 卡只读挂载、核对、拷贝（不改任何二进制，D003）。force=True（刚经网口更新过 SD）一定重拷。
+        2. 版本和功能：一条命令读全，存进 checks['caps']，之后扫描 / 实时 / 吞吐都不再逐个查版本。
+        3. 驱动：已按 cam_serial=1 dma_fast=1 加载就不动；没加载就加载一次（快速 DMA 申请不到 1 MiB 连续内存时驱动自己退回 64 KiB）。"""
         self.run_checked("test \"$(uname -r)\" = '" + KERNEL + "' && test \"$(cat " + DEVICE + "/vendor)\" = 0x4c54 && test \"$(cat " + DEVICE + "/device)\" = 0x3000")
+        names = '|'.join(n.replace('.', '\\.') for n in BOARD_FILES)
+        _, out = self.exchange(f"cat {AUTOSTART_STATUS} 2>/dev/null; cd {BOARD_DIR} 2>/dev/null && test -x sg3000-capture && test -x sg3000-stream && "
+                               f"test -x sg_status && test -s SHA256SUMS && tr -d '\\r' < SHA256SUMS | grep -E ' [*]?({names})$' > .want && "
+                               f"sha256sum -c .want >/dev/null 2>&1 && echo BOARD_FILES_OK", 60)
+        boot = self._autostart_state(out)
+        copied = False
+        if force or 'BOARD_FILES_OK' not in out:
+            self._copy_from_sd()
+            copied = True
+        elif boot.get('this_boot'):
+            self.event('system', '开机自启已把程序拷到板上（SHA256 核对一致），不再从 SD 卡拷贝。')
+        else:
+            self.event('system', '板上已有本次开机加载过的程序（SHA256 核对一致），不再从 SD 卡拷贝。')
+        caps = self._read_caps()
+        for key, expected in (('capture', APP_VERSION), ('stream', STREAM_VERSION)):
+            if expected not in caps[key]:
+                raise RuntimeError(f'板上 {key} 程序版本不对：期望 {expected}，实际「{caps[key] or "无"}」。SD 卡上的程序可能是旧的。')
+        self._load_driver_once()
+        self.checks['prepared'] = True
+        self.checks['stream_prepared'] = True
+        self._scan_find_on_board()
+        return ('已从 SD 卡校验并拷贝程序' if copied else '程序已在板上（未重复拷贝）') + \
+               f"；驱动{'已加载' if self.driver.get('loaded_now') else '沿用已加载的'}（DMA {self._dma_text()}）。尚未启动采集。"
+
+    def _copy_from_sd(self):
+        """SD 卡只读挂载 → 核对 SHA256SUMS → 把有的程序拷进 /tmp/sg3000-board（连同 SHA256SUMS，下次可以免拷）→ 卸载。"""
         self.run_checked(f"mkdir -p {SD_MOUNT}; cd /; umount {SD_MOUNT} 2>/dev/null; umount /mnt/sd* 2>/dev/null; mount -t vfat -o ro /dev/mmcblk0p1 {SD_MOUNT}")
         try:
             rc, _ = self.exchange(f"test -d {SD_BUNDLE}")
             if rc:
-                raise RuntimeError('SD 卡第一个分区根目录下没有 glass-capture 文件夹。按 docs/BRINGUP.md 第 1 步拷贝。')
+                raise RuntimeError('SD 卡第一个分区根目录下没有 glass-capture 文件夹。按 docs/BRINGUP.md 第 1 节拷贝。')
+            # 花括号不能省：校验失败时后面整组都不执行，否则板上有旧程序时末尾的 test 会把失败盖住。
+            # 结果接口在后台跑着，直接覆盖会 "Text file busy"：先停掉、先删再拷；要用时再起新版（_ensure_board_server）。
             self.run_checked(f"cd {SD_BUNDLE} && test -s SHA256SUMS && tr -d '\\r' < SHA256SUMS | sha256sum -c && mkdir -p {BOARD_DIR} /run && "
-                             f"cp sg3000-capture sg3000-stream sg_status {BOARD_DIR}/ && chmod 700 {BOARD_DIR}/sg* && "
-                             f"if [ -f board_session.sh ]; then cp board_session.sh {BOARD_DIR}/ && chmod 700 {BOARD_DIR}/board_session.sh; fi", 20)
-            # 驱动：新目录里有就用新目录的（已由 SHA256SUMS 校验），否则用旧目录里校验过的那一份
-            self.run_checked(f"if [ -f {SD_BUNDLE}/sg3000_rx.ko ]; then cp {SD_BUNDLE}/sg3000_rx.ko {BOARD_DIR}/; "
-                             f"else cd {SD_LEGACY} && test -s SHA256SUMS && tr -d '\\r' < SHA256SUMS | grep ' sg3000_rx.ko$' | sha256sum -c && cp sg3000_rx.ko {BOARD_DIR}/; fi", 20)
-            # PL 程序和比特流：新包才有，旧包没有也不算错（已由上面的 SHA256SUMS 校验）
-            self.run_checked(f"cd {SD_BUNDLE} && for f in sg3000-pl sg_pl.bit.bin; do if [ -f $f ]; then cp $f {BOARD_DIR}/; fi; done; "
-                             f"if [ -f {PL_APP} ]; then chmod 700 {PL_APP}; fi", 60)
+                             f"{{ p=$(pidof sg3000-scan) && kill $p; for f in {' '.join(BOARD_FILES)} SHA256SUMS; do "
+                             f"if [ -f $f ]; then rm -f {BOARD_DIR}/$f; cp $f {BOARD_DIR}/ || exit 1; fi; done; "
+                             f"chmod 700 {BOARD_DIR}/sg* {BOARD_DIR}/board_session.sh 2>/dev/null; test -x {APP}; }}", 90)
+            # 新包里没有驱动时，用旧目录里校验过的那一份
+            self.run_checked(f"if [ ! -f {SD_BUNDLE}/sg3000_rx.ko ]; then cd {SD_LEGACY} && test -s SHA256SUMS && "
+                             f"tr -d '\\r' < SHA256SUMS | grep ' sg3000_rx.ko$' | sha256sum -c && cp sg3000_rx.ko {BOARD_DIR}/; fi", 20)
             _, auto = self.exchange(f"test -f {SD_MOUNT}/uEnv.txt && test -f {SD_MOUNT}/sgimage.ub && echo AUTOSTART_INSTALLED; "
                                     f"cat {AUTOSTART_STATUS} 2>/dev/null", 10)
             self._autostart_state(auto)
         finally:
             self.run_checked('umount ' + SD_MOUNT, allow_cancel=True)
-        for app, expected in ((APP, APP_VERSION), (STREAM_APP, STREAM_VERSION)):
-            out = self.run_checked(app + (' version' if app == APP else ' --version'))
-            if expected not in out:
-                raise RuntimeError(f'{app} 版本不对：期望 {expected}。SD 卡上的程序可能是旧的。')
-        self.run_checked("if [ -L " + DEVICE + "/driver ]; then test \"$(basename \"$(readlink " + DEVICE + "/driver)\")\" = sg3000_rx; elif [ -d /sys/module/sg3000_rx ]; then echo 'Module exists but card is not bound'; exit 1; else insmod " + BOARD_DIR + "/sg3000_rx.ko; fi && test -e " + DEV_NODE, 15)
-        self.checks['prepared'] = True
-        self.checks['stream_prepared'] = True
-        return '已从 SD 卡校验并加载新程序（单帧、连续、体检）和驱动；SD 已卸载。尚未启动采集。'
+
+    def _read_caps(self):
+        """一条命令读出板上各程序的版本和支持的选项，存进 checks['caps']（重启 / 重连 / 重新加载后作废）。"""
+        _, out = self.exchange(
+            f"cd {BOARD_DIR} && printf 'VER_CAPTURE=%s\\n' \"$(./sg3000-capture version 2>&1 | head -n1)\"; "
+            f"printf 'VER_STREAM=%s\\n' \"$(./sg3000-stream --version 2>&1 | head -n1)\"; "
+            f"printf 'VER_PL=%s\\n' \"$(./sg3000-pl --version 2>/dev/null | head -n1)\"; "
+            f"printf 'VER_SCAN=%s\\n' \"$(./sg3000-scan --version 2>/dev/null | head -n1)\"; "
+            f"printf 'OPT_STREAM=%s\\n' \"$(./sg3000-stream --help 2>&1 | grep -o -E -e '--[a-z-]+' | sort -u | tr '\\n' ' ')\"; "
+            f"printf 'OPT_CAPTURE=%s\\n' \"$(./sg3000-capture --help 2>&1 | grep -o -E -e 'send-long|camera-set|bench' | sort -u | tr '\\n' ' ')\"; "
+            f"test -s sg_pl.bit.bin && echo HAVE_BIT", 30)
+        text = out.replace('\r', '')
+        field = lambda k: (re.search(rf'^{k}=(.*)$', text, re.M) or [None, ''])[1].strip()
+        caps = dict(capture=field('VER_CAPTURE'), stream=field('VER_STREAM'), pl=field('VER_PL'), scan=field('VER_SCAN'),
+                    stream_opts=sorted(set(field('OPT_STREAM').split())), capture_cmds=sorted(set(field('OPT_CAPTURE').split())),
+                    bitstream='HAVE_BIT' in text, at=datetime.now().isoformat(timespec='seconds'))
+        with self.lock:
+            self.checks['caps'] = caps
+        return caps
+
+    def _caps(self):
+        """缓存的板上程序版本 / 选项；还没读过（没做初始化）就读一次。"""
+        return self.checks.get('caps') or self._read_caps()
+
+    def _need(self, what, ok, hint='用新版 dist/glass-capture「经网口更新 SD 卡」后再试。'):
+        if not ok:
+            raise RuntimeError(f'板上程序不支持{what}（是旧版）：{hint}')
+
+    def _load_driver_once(self):
+        """驱动只加载一次：已是 cam_serial=1 + dma_fast=1 就沿用；否则（没加载 / 参数不对）加载一次。
+        旧驱动没有这两个参数时退回不带参数加载（DMA 标准模式、相机串口不可用，界面会显示）。"""
+        params = os.path.dirname(CAM_SERIAL_PARAM)          # /sys/module/sg3000_rx/parameters（两个参数同目录）
+        assert params == os.path.dirname(DMA_FAST_PARAM)
+        rc, out = self.exchange(
+            f"P={params}; d=$(basename \"$(readlink {DEVICE}/driver 2>/dev/null)\"); "
+            f"if [ \"$d\" = sg3000_rx ] && [ \"$(cat $P/cam_serial 2>/dev/null)$(cat $P/dma_fast 2>/dev/null)\" = YY ]; then echo DRIVER_KEPT; "
+            f"else if [ -d /sys/module/sg3000_rx ]; then rmmod sg3000_rx || exit 9; fi; k={BOARD_DIR}/sg3000_rx.ko; "
+            f"insmod $k cam_serial=1 dma_fast=1 || insmod $k cam_serial=1 || insmod $k || exit 8; echo DRIVER_LOADED; "
+            f"fi && test -e {DEV_NODE}; r=$?; echo CAM_SERIAL=$(cat $P/cam_serial 2>/dev/null || echo MISSING); "
+            f"echo DMA_FAST=$(cat $P/dma_fast 2>/dev/null || echo MISSING); dmesg | grep -o 'ready at /dev/sg3000[^(]*([^)]*)' | tail -n 1; exit $r", 30)
+        self._read_driver_params(out)
+        if rc:
+            raise RuntimeError('驱动没有加载成功（' + ('板上有别的程序占着采集卡' if rc == 9 else 'insmod 失败') + '）：' + out[-400:])
+        with self.lock:
+            self.driver = dict(self.driver, loaded_now='DRIVER_LOADED' in out)
+
+    def _dma_text(self):
+        d = self.driver or {}
+        mode = d.get('mode')
+        if d.get('dma_fast') == 'MISSING':
+            return '标准（旧版驱动，没有快速模式）'
+        if mode == 'fast':
+            return '快速（每次 1 MiB）'
+        if mode == 'coherent' and d.get('dma_fast') == 'Y':
+            return '标准（快速模式申请不到 1 MiB 连续内存，驱动已退回 64 KiB）'
+        if mode == 'coherent':
+            return '标准（64 KiB）'
+        return '快速（已请求）' if d.get('dma_fast') == 'Y' else '未知'
 
     def _status(self):
         """只读体检：驱动信息、预检五项、两个状态寄存器。不启动采集。"""
@@ -490,12 +576,16 @@ class Console:
         if card:
             with self.lock:
                 self.checks['card'] = card
+                if card.get('max_transfer'):
+                    self.driver = dict(self.driver, mode='fast' if card['max_transfer'] >= 1 << 20 else 'coherent',
+                                       max_transfer=card['max_transfer'])
+                    self.driver['text'] = self._dma_text()
         if rc == 2:
             raise RuntimeError('打不开采集卡设备（驱动没加载，或被别的程序占用）。')
         if rc == 1:
             if 'BOTH Camera Link cables' in output:
                 raise RuntimeError('预检没通过：采集卡设成了 EightyBit（双线），但第 2、3 路像素时钟没有——第二根 Camera Link 线没接上或没信号。'
-                                   '接好第二根线；或者走 B 方案（相机和卡都切 Base 3 Tap，见 BRINGUP 第 5¾ 节）。')
+                                   '接好第二根线；或者重做设备面板里的「单线模式」（相机和卡都切 Base 3 Tap）。')
             raise RuntimeError('体检完成，但预检没通过。看日志里的 Preflight FAILED 那一行和时钟位。')
         return '体检通过：驱动正常、预检五项正常。没有启动采集。'
 
@@ -504,7 +594,7 @@ class Console:
         self.event('system', '正在从采集卡存储读 XML：每次读 4 字节，可能要一两分钟，请不要中断。')
         rc, output = self.exchange(f"mkdir -p {CARD_XML_DIR} && {STATUS_APP} --card-xml {CARD_XML_DIR}", 900)
         if rc == 2:
-            raise RuntimeError('打不开采集卡设备（驱动没加载，或被别的程序占用）。先做「从 SD 加载程序」。')
+            raise RuntimeError('打不开采集卡设备（驱动没加载，或被别的程序占用）。先做「加载程序与驱动」。')
         saved = re.search(r'CardXML saved: (\S+) \((\d+) bytes', output)
         if not saved:
             fail = re.search(r'CardXML FAILED: ([^\r\n]*)', output)
@@ -523,12 +613,13 @@ class Console:
             return
         if state[0] == 'MISSING':
             raise RuntimeError('板上加载的是旧驱动（没有 cam_serial 参数），不能和相机通信。'
-                               'SD 卡 glass-capture/ 里放新编译的 sg3000_rx.ko，再做「02 从 SD 加载程序」。')
-        self.event('system', '正在以 cam_serial=1 重新加载驱动（只多放开相机串口端口 0，采图行为不变）。')
-        # 重载时保留 dma_fast（快速 DMA）设置，不然点一下相机按钮就悄悄退回慢速模式
-        self.run_checked(f"fast=$(cat {DMA_FAST_PARAM} 2>/dev/null); "
-                         f"rmmod sg3000_rx && insmod {BOARD_DIR}/sg3000_rx.ko cam_serial=1 $([ \"$fast\" = Y ] && echo dma_fast=1) && "
-                         f"test -e {DEV_NODE} && test \"$(cat {CAM_SERIAL_PARAM})\" = Y", 20)
+                               'SD 卡 glass-capture/ 里放新编译的 sg3000_rx.ko，再做「加载程序与驱动」。')
+        # 正常情况下「加载程序与驱动」已按 cam_serial=1 dma_fast=1 加载，不会走到这里；这是别人用别的参数加载过驱动时的补救
+        self.event('system', '驱动没有放开相机串口：以 cam_serial=1 dma_fast=1 重新加载一次（采图行为不变）。')
+        out = self.run_checked(f"rmmod sg3000_rx && k={BOARD_DIR}/sg3000_rx.ko && (insmod $k cam_serial=1 dma_fast=1 || insmod $k cam_serial=1) && "
+                               f"test -e {DEV_NODE} && test \"$(cat {CAM_SERIAL_PARAM})\" = Y && printf 'CAM_SERIAL=Y\\nDMA_FAST=' && "
+                               f"(cat {DMA_FAST_PARAM} 2>/dev/null || echo MISSING) && dmesg | grep -o 'ready at /dev/sg3000[^(]*([^)]*)' | tail -n 1", 20)
+        self._read_driver_params(out)
 
     def _camera_probe(self):
         """只读：GenCP 读相机厂商、型号、序列号、XML 清单表。"""
@@ -598,11 +689,11 @@ class Console:
                 '；'.join(f'{k}={v}' for k, v in key.items()))
 
     def _board_session(self):
-        """一键上板测试：板上跑 board_session.sh（BRINGUP 5⅞ + 5⁹ + CPU 基准，约 4–6 分钟），取回结果包并解开。"""
+        """一键上板测试：板上跑 board_session.sh（测试图、实拍、DMA 吞吐、15 kHz、CPU 基准，约 4–6 分钟），取回结果包并解开。"""
         import tarfile
         rc, _ = self.exchange(f"test -f {BOARD_DIR}/board_session.sh", 10)
         if rc:
-            raise RuntimeError('板上没有 board_session.sh：SD 卡里的 glass-capture/ 是旧版。用新 dist 更新 SD 卡，再做「02 从 SD 加载程序」。')
+            raise RuntimeError('板上没有 board_session.sh：SD 卡里的 glass-capture/ 是旧版。用新 dist 更新 SD 卡，再做「加载程序与驱动」。')
         self.event('system', '一键上板测试开始：会重载驱动、切相机和卡到 Base 3 Tap / 16384、拍测试图、调曝光增益、测 DMA 吞吐和 15 kHz，最后测 CPU 处理速度。'
                              '全部断电可恢复，约 4–6 分钟，请不要中断。')
         rc, output = self.exchange(f"sh {BOARD_DIR}/board_session.sh 2>&1", 1800)
@@ -733,7 +824,7 @@ class Console:
                 self.run_checked(f"mkdir -p /mnt/sd && mount -t vfat /dev/mmcblk0p1 /mnt/sd && cp '{target_sd}' {BOARD_CAPTURES}/ && umount /mnt/sd", 15)
                 target = f"{BOARD_CAPTURES}/{Path(target_sd).name}"
             else:
-                raise RuntimeError('板上尚未找到任何已采集的 .pgm 图像。请先点击「04 采集一帧」。')
+                raise RuntimeError('板上尚未找到任何已采集的 .pgm 图像。请先点击「单帧」。')
 
         if self.net:
             local_file, size, w, h = self._fetch_over_network(target)
@@ -803,7 +894,7 @@ class Console:
     def _update_sd(self):
         """经网口把本机 dist/glass-capture 写进板上 SD 卡（不用拔卡），再从 SD 重新加载程序。
         步骤：本机核对 → 板子下载到 /tmp 并核对 → 写进 SD 的 glass-capture.new → 清缓存从卡上读回再核对
-        → 旧目录改名 glass-capture.prev、新目录换上 → sync、卸载 → 「从 SD 加载程序」。任何一步失败都不动旧目录。"""
+        → 旧目录改名 glass-capture.prev、新目录换上 → sync、卸载 → 「加载程序与驱动」。任何一步失败都不动旧目录。"""
         if not self.net:
             raise RuntimeError('先在 设置 → 网络 里「配置并测试」网口：程序要经网口传到板子。')
         files = self._bundle_files()
@@ -829,7 +920,7 @@ class Console:
         finally:
             self.run_checked(f"cd /; sync; umount {SD_MOUNT}", 15, allow_cancel=True)
         self.event('system', 'SD 卡上的 glass-capture 已更新（旧版留在 glass-capture.prev），已 sync 并卸载。开始从 SD 重新加载程序。')
-        loaded = self._prepare()
+        loaded = self._prepare(force=True)
         return 'SD 卡已经网口更新（旧版在 glass-capture.prev），并且 ' + loaded
 
     def _save_sd(self):
@@ -985,7 +1076,7 @@ class Console:
     def _autostart_state(self, text):
         """解析「SD 上装没装开机自启」和本次开机 autostart.sh 的结果（/run/sg3000-autostart.status）。"""
         text = text.replace('\r', '')
-        kv = dict(re.findall(r'^(started|programs|driver|pl|result|finished)=(\S+)$', text, re.M))
+        kv = dict(re.findall(r'^(started|programs|driver|dma|server|pl|result|finished)=(\S+)$', text, re.M))
         info = dict(installed='AUTOSTART_INSTALLED' in text, this_boot=kv or None)
         with self.lock:
             self.pl = dict(self.pl, autostart=info)
@@ -1048,7 +1139,7 @@ class Console:
             self.pl = {}
             self.net = {}
             self.identity_ok = False
-        return '已请求重启板子（已 sync）。约 30 秒后重新「连接」，再「从 SD 加载程序」查看开机自启结果。'
+        return '已请求重启板子（已 sync）。约 30 秒后重新「连接」，再「加载程序与驱动」查看开机自启结果。'
 
     def _autostart_remove(self):
         """撤销开机自启：删掉 SD 根目录的 uEnv.txt 和 sgimage.ub（都是我们加的），下次上电回到原厂引导。"""
@@ -1093,6 +1184,13 @@ class Console:
         return '接收驱动已卸载，已请求同步文件。此操作不会关闭 Linux。'
 
     def accept_stream_line(self, line, channel):
+        if 'SGSCAN {' in line:          # 边录边检的累计颗粒数（每秒一行）
+            progress = self._sgscan(line, 'progress')
+            if progress:
+                with self.lock:
+                    if self.scan.get('phase') == 'recording':
+                        self.scan['live'] = progress
+            return
         data=parse_telemetry(line,channel)
         if data is None:return
         with self.lock:
@@ -1116,16 +1214,14 @@ class Console:
             elif kind == 'ended': self.stream['status'] = 'ended' if all(data[k]==0 for k in ('error','source_error','processing_error','output_error','stop_error')) else 'error'
 
     def _prepare_stream(self):
-        out = self.run_checked(STREAM_APP + ' --version')
-        if STREAM_VERSION not in out:
-            raise RuntimeError('板上没有连续程序，先执行「从 SD 加载程序」。')
+        if STREAM_VERSION not in self._caps()['stream']:
+            raise RuntimeError('板上没有连续程序，先执行「加载程序与驱动」。')
         self.checks['stream_prepared'] = True
-        return '连续程序已在板上（「从 SD 加载程序」时一起拷贝的）。'
+        return '连续程序已在板上（「加载程序与驱动」时一起拷贝的）。'
 
     def _stream(self):
         seconds, processor = self.stream_options['seconds'], self.stream_options['processor']
-        version = self.run_checked(STREAM_APP + ' --version')
-        if STREAM_VERSION not in version: raise RuntimeError('先执行「从 SD 加载程序」。')
+        if STREAM_VERSION not in self._caps()['stream']: raise RuntimeError('先执行「加载程序与驱动」。')
         command = (STREAM_APP + ' --source hardware --processor ' + processor + ' --seconds ' + str(seconds)
                    + ' --queue 4 --max-frame-mib 48 --emit-ms 1000')   # 16384 × 2000 一块约 31 MiB
         if processor == 'pl':
@@ -1163,9 +1259,13 @@ class Console:
         return dict(width=int(m.group(1)), height=int(m.group(2)), bytes=int(m.group(3)), path=m.group(4))
 
     # ==== 整片扫描 ======================================================
-    # 原理：15 kHz × 16384 = 246 MB/s，网口（千兆 ~110 MB/s）和 SD 卡（~19 MB/s）都跟不上，
-    # 所以先把整片玻璃不丢行地录进板上内存（/tmp，约 3 GB），录完再分块经网口传到电脑 D 盘，
-    # 每块带 CRC32 和块号；电脑边收边写盘，不占电脑内存。传完才删板上文件；传失败文件留在板上可重传。
+    # 原理：15 kHz × 16384 = 246 MB/s，网口（千兆 ~110 MB/s）和 SD 卡（~19 MB/s）都跟不上整张原图，
+    # 所以整片玻璃不丢行地录进板上内存（/tmp，约 3 GB），同时 PL 逐像素检测 + ARM 连颗粒（边录边检），
+    # 结果写进板上的结果文件（sg_scanres）。默认原图留在板上，电脑只经板上结果接口（sg3000-scan，HTTP 8772，I8）
+    # 取回：检测汇总、颗粒表、16 倍缩小的预览、缺陷周围的原分辨率小图；要看哪块原图再按区域请求。
+    # 以后板载触控屏走的也是同一个接口。旧流程（整张传电脑 / 存 SD 卡）保留，给调试和论文对比用。
+    RESULT_CROPS = 600            # 录完自动取回多少颗缺陷的小图（按 板内优先、挡光面积从大到小）
+    CROP_SIZE = 64
 
     def _scan_state(self):
         s = dict(self.scan)
@@ -1178,7 +1278,8 @@ class Console:
         """给整片扫描准备板上内存盘，返回 (可录字节数, MemAvailable KiB)。
         板上根文件系统是 initramfs（tmpfs，size = 内存的一半 ≈ 1.8 GiB，df 看不到），
         2026-12-05 实测在 1.87 GB 处 ENOSPC。所以单独挂一个 tmpfs，大小 = MemAvailable − 640 MiB
-        （给系统、DMA 缓存和采集队列留余量），只在空的时候重挂；容量用 stat -f 读（df 对 rootfs 无效）。"""
+        （给系统、DMA 缓存和采集队列留余量），只在空的时候重挂；容量用 stat -f 读（df 对 rootfs 无效）。
+        录制上限再留 256 MiB 给检测结果文件（每颗 48 字节，约 500 万颗）。"""
         out = self.run_checked(
             f"mkdir -p {BOARD_SCAN}; printf 'MEM_AVAIL='; awk '/^MemAvailable:/{{print $2; ok=1; exit}} /^MemFree:/{{f=$2}} END{{if(!ok) print f+0}}' /proc/meminfo; "
             f"printf 'MOUNTED='; grep -c ' {BOARD_SCAN} tmpfs ' /proc/mounts; printf 'FILES='; ls -A {BOARD_SCAN} | wc -l", 10).replace(chr(13), '')
@@ -1187,8 +1288,8 @@ class Console:
         files = re.search(r'^FILES=\s*(\d+)', out, re.M)
         mem_kib = int(mem_m.group(1)) if mem_m else 0
         size_kib = min(mem_kib - 640 * 1024, 3_300_000)
-        if size_kib < 128 * 1024:
-            raise RuntimeError(f'板上可用内存不足（MemAvailable={mem_kib // 1024} MiB），先点「丢弃」释放板上旧扫描或重启板子。')
+        if size_kib < 384 * 1024:
+            raise RuntimeError(f'板上可用内存不足（MemAvailable={mem_kib // 1024} MiB），先删掉板上旧扫描或重启板子。')
         if not (files and int(files.group(1)) == 0) and not (mounted and int(mounted.group(1))):
             raise RuntimeError(f'{BOARD_SCAN} 里有别的文件，拒绝挂载内存盘；请检查板上这个目录。')
         if mounted and int(mounted.group(1)):
@@ -1200,37 +1301,91 @@ class Console:
         m = re.search(r'STATFS (\d+) (\d+)', st)
         if not m:
             raise RuntimeError('读不到板上内存盘容量（stat -f）。' + st[-200:])
-        budget = int(m.group(1)) * int(m.group(2)) - 64 * 1024 * 1024
+        budget = int(m.group(1)) * int(m.group(2)) - 256 * 1024 * 1024
         if budget < 64 * 1024 * 1024:
-            raise RuntimeError('板上内存盘空间不足，先点「丢弃」释放板上旧扫描。')
+            raise RuntimeError('板上内存盘空间不足，先删掉板上旧扫描。')
         return min(budget, 4_200_000_000), mem_kib
 
     def _scan_pending_on_board(self):
-        """板上 /tmp 里还没传走的整片扫描文件（可能是上次中控台会话留下的）。返回 dict 或 None。"""
+        """板上内存盘里的整片扫描（可能是上次中控台会话留下的）。返回 dict 或 None。只读文件头 27 字节。"""
         rc, out = self.exchange(f"for f in {BOARD_SCAN}/glass-*.pgm; do [ -f \"$f\" ] || continue; "
-                                "printf 'PENDING %s %s ' \"$f\" $(wc -c < \"$f\"); sed -n 2p \"$f\"; done", 10)
+                                "printf 'PENDING %s %s ' \"$f\" $(wc -c < \"$f\"); head -c 27 \"$f\" | sed -n 2p | tr -d '\\n'; "
+                                "if [ -f \"${f%.pgm}-summary.json\" ]; then echo ' RESULTS'; else echo; fi; done", 10)
         for line in out.replace('\r', '').splitlines():
-            m = re.match(rf'PENDING ({re.escape(BOARD_SCAN)}/(glass-\d{{8}}-\d{{6}}(?:-\d+)?)\.pgm) (\d+) +(\d+) +(\d+)\s*$', line)
+            m = re.match(rf'PENDING ({re.escape(BOARD_SCAN)}/(glass-\d{{8}}-\d{{6}}(?:-\d+)?)\.pgm) (\d+) +(\d+) +(\d+)( RESULTS)?\s*$', line)
             if m:
                 w, h, n = int(m.group(4)), int(m.group(5)), int(m.group(3))
                 if n == 27 + w * h or n > w * h:
-                    return dict(board_path=m.group(1), name=m.group(2), width=w, height=h, bytes=w * h)
+                    return dict(board_path=m.group(1), name=m.group(2), width=w, height=h, bytes=w * h, has_results=bool(m.group(6)))
         return None
 
+    def _scan_find_on_board(self):
+        """加载程序时顺便看一眼：板上有没有留着的扫描（中控台重启过也能接着取结果、请求原图或删除）。"""
+        try:
+            found = self._scan_pending_on_board()
+        except Exception:
+            return
+        with self.lock:
+            if found and self.scan.get('board_path') != found['board_path']:
+                local = (SCAN_DIR / (found['name'] + '.result.json')).is_file()
+                self.scan = dict(found, phase='done' if local else 'pending', storage='board' if found['has_results'] else 'pc',
+                                 results_saved=local, note='中控台这次启动前就留在板上的扫描')
+            elif not found and self.scan.get('board_path'):
+                self.scan = dict(self.scan, board_path=None)
+
+    def _scan_delete_board(self, name):
+        if not scanlib.NAME.fullmatch(name):
+            raise RuntimeError('板上扫描名不对，拒绝删除。')
+        self.run_checked(f"rm -f {BOARD_SCAN}/{name}.pgm {BOARD_SCAN}/{name}-particles.bin {BOARD_SCAN}/{name}-summary.json", 15)
+
+    @staticmethod
+    def _sgscan(output, event):
+        """板上 SGSCAN {...} 行（不锚定行首：可能粘在回显的 ^C 后面）。"""
+        for text in reversed(re.findall(r'SGSCAN (\{[^\r\n]*\})', output)):
+            try:
+                data = json.loads(text)
+            except ValueError:
+                continue
+            if isinstance(data, dict) and data.get('event') == event:
+                return data
+        return None
+
+    @staticmethod
+    def _counts_text(c):
+        if not c:
+            return '检测结果未知'
+        text = f"颗粒 {int(c.get('particles', 0)):,} 个（板内 {int(c.get('inside', 0)):,}、靠边 {int(c.get('near_edge', 0)):,}、板外 {int(c.get('outside', 0)):,}"
+        if c.get('unknown'):
+            text += f"、没有玻璃范围 {int(c['unknown']):,}"
+        text += '）'
+        if c.get('truncated_blocks'):
+            text += f"；注意 {c['truncated_blocks']} 块颗粒太多被截断，结果不完整"
+        return text
+
     def _scan(self):
-        seconds, storage = self.scan_options['seconds'], self.scan_options['storage']
-        if STREAM_VERSION not in self.run_checked(STREAM_APP + ' --version'):
-            raise RuntimeError('先执行「从 SD 加载程序」。')
-        if '--save-pgm' not in self.run_checked(STREAM_APP + ' --help'):
-            raise RuntimeError('板上 sg3000-stream 是旧版（不支持 --save-pgm），先在 设置 → 驱动与程序 点「经网口更新 SD 卡」。')
-        if storage == 'pc' and 'send-long' not in self.run_checked(APP + ' --help'):
-            raise RuntimeError('板上 sg3000-capture 是旧版（没有 send-long），先在 设置 → 驱动与程序 点「经网口更新 SD 卡」。')
-        self.exchange(f"rm -f {BOARD_SCAN}/glass-*.pgm.tmp", 10)   # 上次录到一半被打断留下的临时文件
+        seconds, storage, replace = self.scan_options['seconds'], self.scan_options['storage'], self.scan_options['replace']
+        caps = self._caps()
+        if STREAM_VERSION not in caps['stream']:
+            raise RuntimeError('先执行「加载程序与驱动」。')
+        self._need('整片扫描（--save-pgm）', '--save-pgm' in caps['stream_opts'])
+        if storage == 'board':
+            self._need('边录边检（--results）', '--results' in caps['stream_opts'])
+        if storage == 'pc':
+            self._need('整张传电脑（send-long）', 'send-long' in caps['capture_cmds'])
+        self.exchange(f"rm -f {BOARD_SCAN}/glass-*.tmp", 10)   # 上次录到一半被打断留下的临时文件
         pending = self._scan_pending_on_board()
         if pending:
-            with self.lock:
-                self.scan = dict(pending, phase='pending', storage='pc')
-            raise RuntimeError(f"板上还有没传走的上一片 {pending['name']}（占板上内存）。先点「重新传输」或「丢弃」再扫描。")
+            if not replace:
+                with self.lock:
+                    keep = self.scan if self.scan.get('name') == pending['name'] else {}
+                    self.scan = dict(keep, **pending, phase=keep.get('phase') if keep.get('phase') in {'done', 'pending'} else 'pending')
+                raise RuntimeError(f"板上还有上一片 {pending['name']} 的原图（占板上内存）。确认不要了再开始（会先删掉它）。")
+            saved = (SCAN_DIR / (pending['name'] + '.result.json')).is_file() or (SCAN_DIR / (pending['name'] + '.pgm')).is_file()
+            self._scan_delete_board(pending['name'])
+            self.event('system', f"已删掉板上上一片 {pending['name']} 的原图" + ('（检测结果已存电脑）。' if saved else '（电脑上没有它的结果）。'))
+        if storage == 'board' and not self.pl.get('loaded'):
+            self.event('system', 'PL 还没加载（边录边检要用），先加载 PL。')
+            self._pl_load()
         budget, mem_kib = self._board_ram_budget()
         card = self.checks.get('card') or {}
         width = int(card.get('CameraWidth') or 16384)
@@ -1245,40 +1400,102 @@ class Console:
         with self.lock:
             self.scan = dict(phase='recording', name=name, storage=storage, seconds=seconds, budget=budget,
                              line_rate=rate, exposure=exposure, width=width, max_seconds=round(max_s, 1) if max_s else None,
-                             started=datetime.now().isoformat(timespec='seconds'))
+                             started=datetime.now().isoformat(timespec='seconds'), live=None)
             self.job['message'] = '录制中：现在让玻璃匀速通过相机，整片过去后点「停止」。'
         self.event('system', f"整片扫描开始录制（板上内存上限 {budget // 1048576} MiB"
-                   + (f"，约 {max_s:.1f} 秒" if max_s else '') + '）。现在让玻璃通过相机；整片过去后点「停止」。')
-        command = (f"{STREAM_APP} --source hardware --processor stats --seconds {seconds} "
-                   f"--queue 4 --max-frame-mib 48 --block-policy strict --max-bytes {budget} "
-                   f"--save-pgm {path} --emit-ms 1000")
-        rc, output = self.exchange(command, seconds + 45 if seconds else float('inf'))
+                   + (f"，约 {max_s:.1f} 秒" if max_s else '') + '）' + ('，PL 边录边检' if storage == 'board' else '')
+                   + '。现在让玻璃通过相机；整片过去后点「停止」。')
+        command = (f"{STREAM_APP} --source hardware --seconds {seconds} --queue 4 --max-frame-mib 48 --block-policy strict "
+                   f"--max-bytes {budget} --save-pgm {path} --emit-ms 1000")
+        if storage == 'board':
+            command += f" --processor pl --pl-bin 3 --max-candidates 65536 --results {BOARD_SCAN}/{name}"
+        else:
+            command += " --processor stats"
+        rc, output = self.exchange(command, seconds + 60 if seconds else float('inf'))
         saved = self._check_record_result(rc, output)
+        summary = self._sgscan(output, 'summary') if storage == 'board' else None
+        if storage == 'board' and not summary:
+            raise RuntimeError('长图录好了，但没收到检测汇总（SGSCAN summary），检测结果可能没写成；原图在板上。' + output[-300:])
         ended = dict(self.stream.get('ended', {}))
         w, h, n = saved['width'], saved['height'], saved['width'] * saved['height']
         limit = ended.get('limit_reached') is True
         with self.lock:
             self.scan.update(phase='pending', board_path=saved['path'], width=w, height=h, bytes=n, limit_reached=limit,
                              cancelled=bool(ended.get('cancelled')), elapsed_ms=int(ended.get('elapsed_ms', 0)),
-                             queue_peak=ended.get('queue_peak'), recorded=datetime.now().isoformat(timespec='seconds'))
+                             queue_peak=ended.get('queue_peak'), recorded=datetime.now().isoformat(timespec='seconds'),
+                             has_results=storage == 'board', results=summary, results_saved=False)
         self.cancel.clear()        # 「停止」= 玻璃已过、结束录制；之后的传输可以再按「停止」中断
         if limit:
             self.event('system', '注意：录满板上内存上限后自动停止，玻璃末尾可能没录到。')
         if storage == 'sd':
             return self._scan_to_sd()
-        return self._scan_send()
+        if storage == 'pc':
+            return self._scan_send()
+        if not self.net:
+            with self.lock:
+                self.scan.update(phase='done')
+            return (f"整片扫描完成：{w} × {h}，{self._counts_text(summary)}。网口没配：颗粒位置、预览和缺陷小图都在板上，"
+                    f"配好网口后点「取回结果」。原图留在板上。")
+        return self._scan_results()
+
+    def _scan_results(self):
+        """经板上结果接口把检测汇总、颗粒表、16 倍预览（最暗 / 平均 / 最亮）和缺陷小图取回电脑；原图留在板上。"""
+        s = dict(self.scan)
+        name = s['name']
+        if not s.get('has_results', True):
+            raise RuntimeError('这片是不带检测录的（原图去向选了整张传电脑 / 存 SD 卡），板上没有检测结果。')
+        with self.lock:
+            self.scan.update(phase='fetching', error=None)
+            self.job['message'] = '正在从板上取回检测结果…'
+        try:
+            self._ensure_board_server()
+            base = f'/api/v1/scans/{name}'
+            summary = json.loads(self._board_get(base + '/summary'))
+            particles = self._board_get(base + '/particles', 300)
+            recs = scanlib.parse_particles(particles)
+            self.job['message'] = f'已取回 {len(recs):,} 颗的颗粒表，正在取 16 倍预览（板上第一次要算几秒）…'
+            previews = {}
+            for k in scanlib.OVERVIEW_KINDS:
+                self._stop_if_cancelled()
+                previews[k] = scanlib.parse_pgm(self._board_get(f'{base}/preview?kind={k}&factor={scanlib.RESULT_FACTOR}', 180))
+            ids = scanlib.crop_order(recs, self.RESULT_CROPS)
+            crops = []
+            for i in range(0, len(ids), 200):
+                self._stop_if_cancelled()
+                self.job['message'] = f'正在取缺陷小图 {i} / {len(ids)}…'
+                crops.append(self._board_get(f"{base}/crops?ids={','.join(map(str, ids[i:i + 200]))}&size={self.CROP_SIZE}", 120))
+            meta = dict(self._scan_meta(), board_name=name, board_path=s.get('board_path'))
+            path = scanlib.save_board_results(SCAN_DIR, name, meta, summary, particles, previews, crops)
+        except BaseException as exc:
+            with self.lock:
+                self.scan.update(phase='pending', error=str(exc))
+            raise
+        with self.lock:
+            # 每块的玻璃范围留在 result.json 里，不放进每次轮询都要传的状态
+            brief = {k: v for k, v in summary.items() if not isinstance(v, list)}
+            self.scan.update(phase='done', results=brief, results_saved=True, local_result=str(path), error=None)
+        note = '（录满内存上限，末尾可能缺）' if s.get('limit_reached') else ''
+        return (f"整片扫描完成{note}：{s.get('width')} × {s.get('height')}，{self._counts_text(summary)}。"
+                f"检测结果、预览和 {len(ids)} 颗缺陷的原分辨率小图已存电脑；原图留在板上，可以框选区域取原图、整张传电脑或删除。")
+
+    def _stop_if_cancelled(self):
+        if self.cancel.is_set():
+            raise InterruptedError('已中断；板上原图和结果都还在，可以再点「取回结果」。')
 
     def _scan_fetch(self):
         return self._scan_send()
 
+    def _scan_sd(self):
+        return self._scan_to_sd()
+
     def _scan_discard(self):
-        path = self.scan['board_path']
-        if not re.fullmatch(re.escape(BOARD_SCAN) + r'/glass-\d{8}-\d{6}(?:-\d+)?\.pgm', path):
+        name = self.scan.get('name') or ''
+        if self.scan.get('board_path') != f'{BOARD_SCAN}/{name}.pgm':
             raise RuntimeError('板上文件路径不对，拒绝删除。')
-        self.run_checked(f"rm -f '{path}'", 15)
+        self._scan_delete_board(name)
         with self.lock:
-            self.scan = dict(phase='discarded', name=self.scan.get('name'))
-        return '已丢弃板上未传的扫描文件，板上内存已释放。'
+            self.scan = dict(self.scan, phase='discarded' if not self.scan.get('results_saved') else 'done', board_path=None)
+        return '已删掉板上这片扫描的原图和板上结果，板上内存已释放。' + ('电脑上的检测结果还在。' if self.scan.get('results_saved') else '')
 
     def _scan_meta(self):
         s = self.scan
@@ -1293,6 +1510,7 @@ class Console:
     def _scan_send(self):
         s = dict(self.scan)
         name, path, w, h, n = s['name'], s['board_path'], s['width'], s['height'], s['bytes']
+        self._need('整张传电脑（send-long）', 'send-long' in self._caps()['capture_cmds'])
         self._ensure_receiver()
         writer = scanlib.LongWriter(SCAN_DIR, name, w, h)
         with self.lock:
@@ -1303,24 +1521,24 @@ class Console:
             rc, output = self.exchange(f"{APP} send-long '{path}' --to {self.net['pc_ip']}:{self.net['port']} --rows 2000",
                                        n / 4e6 + 60)
             if rc or 'Sent long:' not in output:
-                raise RuntimeError('网口传输失败；板上文件还在，可以点「重新传输」。' + output[-300:])
+                raise RuntimeError('网口传输失败；板上文件还在，可以点「整张传到电脑」重试。' + output[-300:])
             if not writer.done.wait(30):
-                raise RuntimeError(f'板子说发完了，电脑只收到 {writer.lines} / {h} 行；板上文件还在，可以「重新传输」。')
+                raise RuntimeError(f'板子说发完了，电脑只收到 {writer.lines} / {h} 行；板上文件还在，可以重试。')
             final = writer.finish()
         except BaseException as exc:
             writer.abort()
             with self.lock:
                 self.scan_rx = None
-                self.scan.update(phase='pending', error=str(exc))
+                self.scan.update(phase='pending' if not s.get('results_saved') else 'done', error=str(exc))
             raise
         with self.lock:
             self.scan_rx = None
         scanlib.write_meta(SCAN_DIR, name, self._scan_meta())
-        self.exchange(f"rm -f '{path}'", 15, allow_cancel=True)
+        self._scan_delete_board(name)
         with self.lock:
             self.scan.update(phase='done', board_path=None, local_path=str(final))
         note = '（录满内存上限，末尾可能缺）' if s.get('limit_reached') else ''
-        return f'整片扫描完成{note}：{final}（{w} × {h}，{n / 1048576:.0f} MB），已从板上内存删除。'
+        return f'整张原图已传到电脑{note}：{final}（{w} × {h}，{n / 1048576:.0f} MB），已从板上内存删除。'
 
     def _scan_to_sd(self):
         s = dict(self.scan)
@@ -1342,16 +1560,116 @@ class Console:
                 raise RuntimeError('SD 卡上的文件字节数与板上不一致；板上文件还在。')
         except BaseException as exc:
             with self.lock:
-                self.scan.update(phase='pending', error=str(exc))
+                self.scan.update(phase='pending' if not s.get('results_saved') else 'done', error=str(exc))
             raise
         finally:
             if mounted:
                 self.exchange(f"cd /; sync; umount {SD_MOUNT}", 120, allow_cancel=True)
-        self.exchange(f"rm -f '{path}'", 15, allow_cancel=True)
+        self._scan_delete_board(name)
         with self.lock:
             self.scan.update(phase='done', board_path=None, sd_name=name + '.pgm')
-        return (f"整片扫描已存 SD 卡：{name}.pgm（{s['width']} × {s['height']}，{n / 1048576:.0f} MB），已 sync 并卸载。"
+        return (f"整片扫描原图已存 SD 卡：{name}.pgm（{s['width']} × {s['height']}，{n / 1048576:.0f} MB），已 sync 并卸载。"
                 f"断电拔卡后把它拷到 {SCAN_DIR}，「整片扫描」列表里就能看。")
+
+    # ---- 板上结果接口（sg3000-scan，HTTP）--------------------------------
+
+    def _board_get(self, path, timeout=30):
+        """GET 板上结果接口。不走系统代理；HTTP 错误、长度不对都报错。"""
+        import urllib.error
+        import urllib.request
+        ip = (self.net or {}).get('board_ip')
+        if not ip:
+            raise RuntimeError('不知道板子的网口地址：在 设置 → 网络 里重新「配置并测试」。')
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(f'http://{ip}:{SCAN_PORT}{path}', timeout=timeout) as r:
+                data = r.read()
+                length = r.headers.get('Content-Length')
+                if length is not None and int(length) != len(data):
+                    raise RuntimeError(f'板上结果接口回复不完整（{len(data)} / {length} 字节）。')
+                return data
+        except urllib.error.HTTPError as exc:
+            try:
+                detail = json.loads(exc.read()).get('error', '')
+            except ValueError:
+                detail = ''
+            raise RuntimeError(f'板上结果接口返回 {exc.code}（{detail or exc.reason}）：{path.split("?")[0]}')
+
+    def _ensure_board_server(self):
+        """板上结果接口在不在；不在就经串口在后台起一个（开机自启已经起了的话不会走到这里）。"""
+        try:
+            self._board_get('/api/v1/ping', 3)
+            return
+        except Exception:
+            pass
+        self._need('结果请求接口（sg3000-scan）', SCAN_VERSION in self._caps().get('scan', ''))
+        self.run_checked(f"mkdir -p {BOARD_SCAN}; S=; command -v setsid >/dev/null && S=setsid; "
+                         f"($S {SCAN_APP} serve --dir {BOARD_SCAN} --port {SCAN_PORT} </dev/null >{SCAN_LOG} 2>&1 &); sleep 1; cat {SCAN_LOG}", 15)
+        last = None
+        for _ in range(6):
+            try:
+                self._board_get('/api/v1/ping', 3)
+                self.event('system', f"板上结果接口已启动：http://{self.net['board_ip']}:{SCAN_PORT}/api/v1/")
+                return
+            except Exception as exc:
+                last = exc
+                time.sleep(0.5)
+        raise RuntimeError(f"板上结果接口（{self.net.get('board_ip')}:{SCAN_PORT}）连不上：{last}。日志里有 {SCAN_LOG} 的内容。")
+
+    @staticmethod
+    def _check_region(options):
+        vals = {k: options.get(k) for k in ('x0', 'y0', 'w', 'h')}
+        if any(type(v) is not int or v < 0 for v in vals.values()) or vals['w'] < 1 or vals['h'] < 1 \
+                or vals['w'] > 65535 or vals['w'] * vals['h'] > 1 << 30:
+            raise ValueError('区域要是非负整数 x0、y0、w、h，宽 ≤ 65535，面积 ≤ 1 GiB。')
+        return vals
+
+    def _scan_region(self):
+        """把板上原图的一块（框选的区域，原分辨率）存成电脑上的一张 PGM。分条请求（每条 ≤ 32 MB），边收边写。"""
+        o, s = self.region_options, dict(self.scan)
+        name, W, H = s['name'], int(s['width']), int(s['height'])
+        x0, y0 = min(o['x0'], W - 1), min(o['y0'], H - 1)
+        w, h = min(o['w'], W - x0), min(o['h'], H - y0)
+        self._ensure_board_server()
+        SCAN_DIR.mkdir(parents=True, exist_ok=True)
+        out = SCAN_DIR / f'{name}-x{x0}-y{y0}-{w}x{h}.pgm'
+        part = out.with_name(out.name + '.partial')
+        band = max(1, min(h, (32 << 20) // w))
+        done = 0
+        try:
+            with open(part, 'wb') as f:
+                f.write(f'P5\n{w} {h}\n255\n'.encode('ascii'))
+                while done < h:
+                    if self.cancel.is_set():
+                        raise InterruptedError('已停止取原图（没有保存）。')
+                    n = min(band, h - done)
+                    img = scanlib.parse_pgm(self._board_get(f'/api/v1/scans/{name}/roi?x={x0}&y={y0 + done}&w={w}&h={n}&step=1', 120))
+                    if img.shape != (n, w):
+                        raise RuntimeError(f'板上回的区域尺寸不对：{img.shape}，期望 {(n, w)}。')
+                    f.write(img.tobytes())
+                    done += n
+                    self.job['message'] = f'正在取原图 {done:,} / {h:,} 行…'
+            os.replace(part, out)
+        except BaseException:
+            try:
+                part.unlink()
+            except OSError:
+                pass
+            raise
+        return f'已把板上原图 x {x0}–{x0 + w - 1}、y {y0:,}–{y0 + h - 1:,}（{w} × {h}，{w * h / 1e6:.1f} MB）存到 {out}。'
+
+    def board_roi_png(self, name, x0, y0, w, h, step=1, kind='mean'):
+        """页面看原图（这片原图在板上、电脑上没有时）：向板上请求一块，转成 PNG。"""
+        name = scanlib.check_name(name)
+        if kind not in scanlib.OVERVIEW_KINDS or not 1 <= int(step) <= 256:
+            raise ValueError('step 1..256，kind 只能是 min / mean / max。')
+        data = self._board_get(f'/api/v1/scans/{name}/roi?x={int(x0)}&y={int(y0)}&w={int(w)}&h={int(h)}&step={int(step)}&kind={kind}', 60)
+        return scanlib.png_bytes(scanlib.parse_pgm(data))
+
+    def board_crop_png(self, name, pid, size=64):
+        name = scanlib.check_name(name)
+        data = self._board_get(f'/api/v1/scans/{name}/crop?id={int(pid)}&size={int(size)}&fmt=pgm', 30)
+        return scanlib.png_bytes(scanlib.parse_pgm(data))
 
     # ==== 网口 ==========================================================
 
@@ -1375,7 +1693,7 @@ class Console:
         if rc or not done:
             raise RuntimeError('卡参数没写成：' + output[-400:])
         old, _, back = (int(x) for x in done.groups()[1:])
-        return f"采集卡 {o['name']}：{old} → {back}（已读回确认）。重新「04 采集一帧」看效果；断电后恢复默认。"
+        return f"采集卡 {o['name']}：{old} → {back}（已读回确认）。重新「单帧」看效果；断电后恢复默认。"
 
     # 和板上 cam_set_check()（board/camera_ctrl/cam_set.c）一致；锁定条件和曝光上下限由板上按相机当前状态再查一次。
     CAMERA_SET_INTS = {'ClConfiguration': (0, 3), 'DeviceTapGeometry': (2, 3),
@@ -1465,7 +1783,7 @@ class Console:
         now = (f"相机现在 ClConfiguration={state.group(1)}（{mode.get(int(state.group(1)), '?')}）、"
                f"DeviceTapGeometry={state.group(2)}。") if state else ''
         value = re.search(r'CameraValue \w+ = ([^\r\n]*)', output)
-        tail = '采集卡要改成同样的模式（见 BRINGUP 第 5¾ 节）；' if o['name'] in ('ClConfiguration', 'DeviceTapGeometry') else ''
+        tail = '采集卡要改成同样的模式；' if o['name'] in ('ClConfiguration', 'DeviceTapGeometry') else ''
         return (f"相机 {o['name']}：{old} → {back}（已读回确认" + (f"，= {value.group(1)}" if value else '') + "）。" + now +
                 tail + '没有保存，相机断电后恢复。')
 
@@ -1623,12 +1941,10 @@ class Console:
 
     def _live(self):
         """流式实时对焦：临时切 CameraHeight=200，用 sg3000-stream --processor focus 连续吐出 SGFOCUS（~4–5 Hz，零文件 I/O）；退出时恢复原块高并保存最后一帧。"""
-        version = self.run_checked(STREAM_APP + ' --version')
-        if STREAM_VERSION not in version:
-            raise RuntimeError('先执行「从 SD 加载程序」。')
-        help_out = self.run_checked(STREAM_APP + ' --help')
-        if '--focus-rows' not in help_out:
-            raise RuntimeError('板上 sg3000-stream 是旧版（不支持流式对焦 --processor focus）。请更新 SD 卡 dist/glass-capture 并执行「从 SD 加载程序」。')
+        caps = self._caps()
+        if STREAM_VERSION not in caps['stream']:
+            raise RuntimeError('先执行「加载程序与驱动」。')
+        self._need('实时预览（--processor focus）', '--focus-rows' in caps['stream_opts'])
 
         limit = self.snap_options['count']
         saved_height = None
@@ -1751,37 +2067,29 @@ class Console:
                                                           at=datetime.now().isoformat(timespec='seconds')))
             self.event('result' if ok else 'error', message)
 
-    def _driver(self):
-        """重新加载驱动，选择 DMA 模式（dma_fast=1：1 MiB 缓存缓冲区；否则 64 KiB 旧模式）。相机串口一并放开。"""
-        fast = self.driver_options['dma_fast']
-        rc, output = self.exchange(f"if [ -d /sys/module/sg3000_rx ]; then rmmod sg3000_rx || exit 9; fi; "
-                                   f"insmod {BOARD_DIR}/sg3000_rx.ko cam_serial=1{' dma_fast=1' if fast else ''} && test -e {DEV_NODE} && "
-                                   f"printf 'CAM_SERIAL='; cat {CAM_SERIAL_PARAM}; printf 'DMA_FAST='; cat {DMA_FAST_PARAM} 2>/dev/null || echo MISSING; "
-                                   f"dmesg | tail -n 3", 30)
-        self._read_driver_params(output)
-        if rc:
-            raise RuntimeError('驱动没有加载成功：' + output[-500:])
-        if fast and self.driver.get('dma_fast') != 'Y':
-            raise RuntimeError('驱动已加载，但快速 DMA 没有生效（这份 sg3000_rx.ko 没有 dma_fast 参数，或 2 MiB 缓冲区申请不到）。现在是旧模式。')
-        self.checks['prepared'] = True
-        return f"驱动已重新加载：相机串口已放开，DMA {'快速模式（1 MiB）' if fast else '旧模式（64 KiB）'}。"
-
     def _read_driver_params(self, output):
+        """CAM_SERIAL= / DMA_FAST= 两行（模块参数）和驱动加载时的 dmesg 那一行（实际用上的 DMA 方式）。"""
         text = output.replace('\r', '')
         cam = re.search(r'^CAM_SERIAL=(\S*)', text, re.M)
         fast = re.search(r'^DMA_FAST=(\S*)', text, re.M)
-        if cam or fast:
+        ready = re.search(r'\((?:experimental, )?(fast cached|coherent) DMA, (\d+)-byte transfers\)', text)
+        if cam or fast or ready:
             with self.lock:
-                self.driver = dict(cam_serial=cam.group(1) if cam else '', dma_fast=fast.group(1) if fast else '',
-                                   at=datetime.now().isoformat(timespec='seconds'))
+                d = dict(self.driver)
+                if cam or fast:
+                    d.update(cam_serial=cam.group(1) if cam else '', dma_fast=fast.group(1) if fast else '')
+                if ready:
+                    d.update(mode='fast' if ready.group(1) == 'fast cached' else 'coherent', max_transfer=int(ready.group(2)))
+                d['at'] = datetime.now().isoformat(timespec='seconds')
+                d['text'] = None
+                self.driver = d
+                self.driver['text'] = self._dma_text()
 
     def _wrap_check(self):
         """4 GiB 回绕实测：卡的 src_addr 是 32 位递增地址，累计 4 GiB 时有一块跨过 2^32，程序在边界处拆两段读。
         这里连续采到跨过边界后几块，让 sg3000-stream --wrap-check 把跨界那块和紧随其后那块分别与上一块逐字节比较。
         画面静止（建议开测试图）时应全为 0；不为 0 说明卡不是按 32 位自然回绕写的，拆读方式不对。"""
-        help_out = self.run_checked(STREAM_APP + ' --help')
-        if '--wrap-check' not in help_out:
-            raise RuntimeError('板上 sg3000-stream 不支持 --wrap-check：用新版 dist/glass-capture 更新 SD 卡，再做「从 SD 加载程序」。')
+        self._need(' 4 GiB 回绕验证（--wrap-check）', '--wrap-check' in self._caps()['stream_opts'])
         rate = float((self.camera.get('params', {}).get('LineRate') or {}).get('value') or 10000.0)
         blocks = 1330                                   # 16384×200 一块 3276800 B，第 1311 块跨 4 GiB
         timeout = blocks / (rate / 200.0) + 60
@@ -1842,8 +2150,8 @@ class Console:
         """在线加载 PL 比特流（fpga_manager），确认 ID。不动 BOOT.BIN；重启后要重新加载。"""
         rc, _ = self.exchange(f"test -x {PL_APP} && test -s {PL_BIT}")
         if rc:
-            raise RuntimeError('板上没有 sg3000-pl 或比特流：先把新 SD 包（含 sg_pl.bit.bin）经网口更新到 SD，再「从 SD 加载程序」。')
-        if PL_VERSION not in self.run_checked(PL_APP + ' --version'):
+            raise RuntimeError('板上没有 sg3000-pl 或比特流：先把新 SD 包（含 sg_pl.bit.bin）经网口更新到 SD，再「加载程序与驱动」。')
+        if PL_VERSION not in self._caps()['pl']:
             raise RuntimeError(f'sg3000-pl 版本不对：期望 {PL_VERSION}。')
         rc, output = self.exchange(f"{PL_APP} load {PL_BIT} 2>&1", 60)
         data = self._sgpl(output, 'load')
@@ -2112,7 +2420,7 @@ class Console:
         o = self.net_options
         self.net = {}
         if APP_VERSION not in self.run_checked(APP + ' version'):
-            raise RuntimeError('先执行「从 SD 加载程序」：网口测试要用新版 sg3000-capture。')
+            raise RuntimeError('先执行「加载程序与驱动」：网口测试要用新版 sg3000-capture。')
         self._ensure_receiver()
         show = 'if command -v ip >/dev/null; then ip -4 addr show dev eth0; else ifconfig eth0; fi'
         # 板子每次重启 eth0 都没有地址（DHCP 拿不到）。没填板子 IP 又没地址时，自动用电脑同网段的 .20
@@ -2127,8 +2435,12 @@ class Console:
             self.run_checked(f"if command -v ip >/dev/null; then ip link set eth0 up && "
                              f"(ip -4 addr show dev eth0 | grep -q 'inet {b}/' || ip addr add {b}/24 dev eth0); "
                              f"else ifconfig eth0 {b} netmask 255.255.255.0 up; fi")
-        if 'inet ' not in self.run_checked(show):
+        shown = self.run_checked(show)
+        addr = re.search(r'inet (?:addr:)?(\d+\.\d+\.\d+\.\d+)', shown)
+        if not addr:
             raise RuntimeError('板子网口 eth0 没有拿到 IP 地址，网口没法用。')
+        if not o['board_ip']:
+            o = dict(o, board_ip=addr.group(1))     # 板子本来就有地址：记下来，结果接口要用
         before = len(self.net_frames)
         rc, output = self.exchange(f"printf 'P5\\n4 1\\n255\\nABCD' > {BOARD_DIR}/nettest.pgm && "
                                    f"{APP} send {BOARD_DIR}/nettest.pgm --to {o['pc_ip']}:{NET_PORT}", 20)

@@ -41,6 +41,7 @@
 #include "tx_tcp.h"
 #include "sg_candidates.h"
 #include "sg_plproc.h"
+#include "sg_scanres.h"
 #include "sg_pgmcheck.h"
 #include "pgm_write.h"
 #include "sg_err.h"
@@ -418,6 +419,7 @@ static void usage(void)
          "Diagnose: --wrap-check (compare the block crossing the 4 GiB card address with the previous one)\n"
          "Candidates: --min-area 2 --max-area 0 --max-candidates 4096 --background FILE.csv\n"
          "PL detect: --processor pl --pl-bin 3|1 --pl-k 428 [--no-glass] (load the bitstream first: sg3000-pl load)\n"
+         "Scan results: --results PREFIX (with --processor pl: PREFIX-particles.bin + PREFIX-summary.json, see I8)\n"
          "Network: --tcp IP[:PORT] (send candidates per block) --tcp-frame-every 0 (send raw block every N)\n"
          "Synthetic only: --width 256 --height 64 --synthetic-delay-ms 50\n"
          "Output: SGJSON/SGFOCUS lines to stdout; image file written only when --save-pgm or --save-last is given.");
@@ -545,6 +547,49 @@ static int focus_sink_publish(void *context, const struct sg_image_view *v,
         return -EOVERFLOW;
     }
     return tx_jsonl_emit(buf, timeout_ms);
+}
+
+/* ==== 整片扫描结果出口：每块结束的颗粒（完整字段）追加进结果文件（sg_scanres） ==== */
+
+struct results_sink {
+    struct sg_scanres *res;
+    const struct sg_processor *proc;
+    uint64_t next_emit_ns, interval_ns;
+    struct sg_result_sink next;
+};
+
+static int results_publish(void *context, const struct sg_image_view *v,
+                           const struct sg_processing_result *r, uint32_t timeout_ms)
+{
+    struct results_sink *rs = context;
+    const struct sg_particle *q;
+    const struct sg_glass_block *gb = NULL;
+    uint32_t n, flags;
+    int ret = sg_plproc_last_particles(rs->proc, &q, &n, &flags);
+
+    if (!ret) {
+        if (sg_plproc_glass(rs->proc, &gb)) {
+            gb = NULL;
+        }
+        ret = sg_scanres_block(rs->res, v->first_line, v->first_line + v->height, q, n, flags, gb);
+    }
+    if (ret) {
+        return ret;
+    }
+    const uint64_t now = sg_monotonic_ns();
+    if (now >= rs->next_emit_ns) {
+        /* 录制中每秒一行累计数（中控台 / 触控屏显示用）；串口慢写不出去不算错 */
+        struct sg_scanres_counts c;
+        char line[256];
+        sg_scanres_counts(rs->res, &c);
+        snprintf(line, sizeof(line),
+                 "SGSCAN {\"event\":\"progress\",\"rows\":%" PRIu64 ",\"blocks\":%u,\"particles\":%" PRIu64
+                 ",\"dark\":%" PRIu64 ",\"bright\":%" PRIu64 ",\"truncated_blocks\":%u}\n",
+                 c.rows, c.blocks, c.total, c.dark, c.bright, c.truncated_blocks);
+        (void)tx_jsonl_emit(line, 200);
+        rs->next_emit_ns = now + rs->interval_ns;
+    }
+    return rs->next.publish ? rs->next.publish(rs->next.context, v, r, timeout_ms) : 0;
 }
 
 /* ==== 连续长图出口：按块无丢行拼接写单个 P5 Mono8 PGM ========================= */
@@ -819,12 +864,14 @@ int main(int argc, char **argv)
         {"save-last", 1, 0, 'L'}, {"wrap-check", 0, 0, 'X'},
         {"min-area", 1, 0, 'A'}, {"max-area", 1, 0, 'B'}, {"max-candidates", 1, 0, 'C'},
         {"background", 1, 0, 'G'}, {"tcp", 1, 0, 'T'}, {"tcp-frame-every", 1, 0, 'F'},
-        {"pl-bin", 1, 0, 'H'}, {"pl-k", 1, 0, 'K'}, {"no-glass", 0, 0, 'N'},
+        {"pl-bin", 1, 0, 'H'}, {"pl-k", 1, 0, 'K'}, {"no-glass", 0, 0, 'N'}, {"results", 1, 0, 'R'},
         {"version", 0, 0, 'v'}, {"help", 0, 0, '?'}, {0, 0, 0, 0}};
     struct sg_plproc_params plp = { 3, -1, 4096, 0, 1 };   /* 玻璃范围默认开，--no-glass 关 */
     const char *source_name = "hardware", *processor_name = "stats";
     const char *device = SG_DEFAULT_DEVICE, *background_path = NULL, *tcp_target = NULL;
-    const char *save_pgm_path = NULL, *save_last_path = NULL;
+    const char *save_pgm_path = NULL, *save_last_path = NULL, *results_prefix = NULL;
+    struct results_sink results = { 0 };
+    struct sg_plproc_stats pl_stats = { 0 };
     struct sg_candidate_params cand = { 0, 2, 0, 4096 };
     struct tx_tcp tcp = { -1, 0 };
     struct tx_tcp_sink tcp_sink;
@@ -887,6 +934,7 @@ int main(int argc, char **argv)
         case 'H': plp.bin = (int)number(optarg, 3); break;
         case 'K': plp.k = (int)number(optarg, 4095); break;
         case 'N': plp.glass_roi = 0; break;
+        case 'R': results_prefix = optarg; break;
         case 'w': synthetic.width = (uint32_t)number(optarg, 32768); break;
         case 'h': synthetic.height = (uint32_t)number(optarg, 32768); break;
         case 'i': synthetic.delay = (uint32_t)number(optarg, 10000); break;
@@ -908,6 +956,7 @@ int main(int argc, char **argv)
          strcmp(processor_name, "focus") && strcmp(processor_name, "pl")) ||
         (plp.bin != 1 && plp.bin != 3) ||
         (frame_every && !tcp_target) ||
+        (results_prefix && strcmp(processor_name, "pl")) ||
         focus.bins < 8 || focus.bins > 256 ||
         !o.queue_depth || !o.max_frame_bytes || !o.processing_timeout_ms || !emit_ms ||
         o.max_frame_bytes * (o.queue_depth + 2u) > UINT64_C(512) * 1024 * 1024 ||
@@ -1007,6 +1056,17 @@ int main(int argc, char **argv)
             tx_tcp_sink(&tcp_sink, &sink);
         }
     }
+    if (results_prefix) {
+        ret = sg_scanres_open(&results.res, results_prefix, 16384u, plp.bin);
+        if (ret) {
+            fprintf(stderr, "Cannot open scan results %s: %s\n", results_prefix, strerror(-ret));
+            goto done;
+        }
+        results.proc = &processor;
+        results.interval_ns = 1000000000u;
+        results.next = sink;
+        sink = (struct sg_result_sink){ &results, results_publish };
+    }
     if (save_pgm_path) {
         ret = pgm_stream_open(&pgm, save_pgm_path, sink);
         if (ret) {
@@ -1037,9 +1097,26 @@ int main(int argc, char **argv)
 
     /* ---- 干活 ---- */
     ret = sg_pipeline_run(&source, &processor, &sink, &o, &stats);
+    if (results.res && ret == 0) {
+        /* 流结束时还开着的颗粒（录制终点切到的）也要进结果，不能悄悄丢 */
+        const struct sg_particle *q;
+        uint32_t n, flags;
+        e = sg_plproc_flush(&processor);
+        if (!e) {
+            e = sg_plproc_last_particles(&processor, &q, &n, &flags);
+        }
+        if (!e) {
+            e = sg_scanres_tail(results.res, q, n, flags);
+        }
+        if (e) {
+            stats.output_error = e;
+            ret = e;
+        }
+    }
     if (sg_plproc_is(&processor)) {
         struct sg_plproc_stats ps;
         if (!sg_plproc_stats(&processor, &ps) && ps.blocks) {
+            pl_stats = ps;
             snprintf(line, sizeof(line),
                      "SGJSON {\"schema\":1,\"event\":\"pl_stats\",\"blocks\":%" PRIu64 ",\"words\":%" PRIu64 ",\"particles\":%" PRIu64 ","
                      "\"copy_ms_avg\":%.1f,\"pl_wait_ms_avg\":%.1f,\"out_ms_avg\":%.1f,\"feed_ms_avg\":%.1f,\"glass_ms_avg\":%.1f,"
@@ -1089,6 +1166,38 @@ done:
             }
         } else if (!ret) {
             ret = pgm.lines == 0 ? -ENODATA : -EPROTO;
+        }
+    }
+    if (results.res) {
+        /* 结果和长图同进同退：长图没发布（丢块、队列满、出错），结果也不留 */
+        int commit = ret == 0 && stats.id_discontinuities == 0 && stats.queue_full_events == 0;
+        struct sg_scanres_counts c;
+        char extra[512];
+        snprintf(extra, sizeof(extra),
+                 "\"pgm\":\"%s\",\"elapsed_ms\":%" PRIu64 ",\"limit_reached\":%s,\"queue_peak\":%u,"
+                 "\"pl_process_ms_avg\":%.1f,\"pl_process_ms_max\":%.1f",
+                 save_pgm_path ? (strrchr(save_pgm_path, '/') ? strrchr(save_pgm_path, '/') + 1 : save_pgm_path) : "",
+                 (stats.finished_ns - stats.started_ns) / 1000000u, stats.limit_reached ? "true" : "false",
+                 stats.queue_peak, pl_stats.blocks ? pl_stats.total_ms / pl_stats.blocks : 0.0, pl_stats.max_ms);
+        e = sg_scanres_close(results.res, commit, extra, &c);
+        results.res = NULL;
+        if (e) {
+            stats.output_error = e;
+            if (!ret) {
+                ret = e;
+            }
+        } else if (commit) {
+            snprintf(line, sizeof(line),
+                     "SGSCAN {\"event\":\"summary\",\"prefix\":\"%s\",\"rows\":%" PRIu64 ",\"blocks\":%u,"
+                     "\"particles\":%" PRIu64 ",\"dark\":%" PRIu64 ",\"bright\":%" PRIu64 ",\"inside\":%" PRIu64
+                     ",\"near_edge\":%" PRIu64 ",\"outside\":%" PRIu64 ",\"unknown\":%" PRIu64
+                     ",\"glass_final\":%s,\"truncated_blocks\":%u}\n",
+                     results_prefix, c.rows, c.blocks, c.total, c.dark, c.bright, c.inside, c.near_edge,
+                     c.outside, c.unknown, c.glass_final ? "true" : "false", c.truncated_blocks);
+            e = tx_jsonl_emit(line, 2000);
+            if (!ret) {
+                ret = e;
+            }
         }
     }
     if (save_last_path && focus.last_buf && focus.last_len > 0 && ret == 0) {

@@ -92,7 +92,8 @@ def test_back_surface_particles_are_flagged_blurred():
 def test_cli_chain_sim_detect_truth_match(tmp_path):
     """附录 A 的三条命令：仿真 → 检测 → V4 真值比对。"""
     out = tmp_path / "sim"
-    run = lambda *a: subprocess.run([sys.executable, "-I", *map(str, a)], capture_output=True, text=True, check=True)
+    run = lambda *a: subprocess.run([sys.executable, "-I", "-X", "utf8", *map(str, a)], capture_output=True,
+                                    text=True, encoding="utf-8", check=True)
     run(REPO / "host/detect/sim_particles.py", out, "--sizes", "30,20", "--count", "10",
         "--width", "1024", "--height", "512")
     assert (out / "params.json").exists() and (out / "truth.csv").read_text().startswith("x,y,size_um")

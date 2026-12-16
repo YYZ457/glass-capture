@@ -10,7 +10,7 @@ from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
 url = 'http://127.0.0.1:8767/'
-VERSION = '1.2'   # 必须等于 server.py 的 CONSOLE_VERSION，否则永远认不出已启动的服务
+VERSION = '1.3'   # 必须等于 server.py 的 CONSOLE_VERSION，否则永远认不出已启动的服务
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 

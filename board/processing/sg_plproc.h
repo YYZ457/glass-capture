@@ -17,6 +17,7 @@
 #include "sg_candidates.h"
 #include "sg_processing.h"
 #include "sg_glass.h"
+#include "sg_particles.h"
 
 #define SG_PLPROC_ALGORITHM 3
 #define SG_CAND_FLAG_TRUNCATED 1u
@@ -41,6 +42,11 @@ int sg_plproc_stats(const struct sg_processor *p, struct sg_plproc_stats *out);
 int sg_plproc_is(const struct sg_processor *p);
 /* 最近一块结束的颗粒；flags 见上面两个位。 */
 int sg_plproc_last(const struct sg_processor *p, const struct sg_candidate **c, uint32_t *count, uint32_t *flags);
+/* 最近一块结束的颗粒，完整字段（坐标是流的绝对行号，= 整片扫描 PGM 的行号）；和 sg_plproc_last 一一对应、同样截断。 */
+int sg_plproc_last_particles(const struct sg_processor *p, const struct sg_particle **q, uint32_t *count, uint32_t *flags);
+/* 流结束时调用（sg_pipeline_run 返回之后、和 process 不同时）：把还开着的颗粒全部结束，
+ * 之后 sg_plproc_last / sg_plproc_last_particles 取到的就是这些"收尾"颗粒（不再有玻璃范围）。 */
+int sg_plproc_flush(struct sg_processor *p);
 /* 最近一块的玻璃范围（流式临时结果）；没开 glass_roi 或这块没算出来返回 -ENODATA。 */
 int sg_plproc_glass(const struct sg_processor *p, const struct sg_glass_block **b);
 #endif

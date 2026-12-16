@@ -135,8 +135,10 @@ class ConsoleScanTests(unittest.TestCase):
         c = transport.Console(self.tmp.name, FakeSerial)
         c.net = dict(pc_ip='192.168.1.10', board_ip='192.168.1.20', port=8770)
         c.camera = {'params': {'LineRate': {'value': 10000.0}, 'ExposureTime': {'value': 50.0}}}
-        c.checks = {'card': {'CameraWidth': 256}}
-        c.scan_options = dict(seconds=0, storage=storage)
+        c.checks = {'card': {'CameraWidth': 256},       # 版本和选项在「加载程序与驱动」时读过一次，这里直接给
+                    'caps': dict(capture='sg3000-capture 1.0 ABI 1', stream='sg3000-stream 0.2 ABI 1', pl='', scan='',
+                                 stream_opts=['--save-pgm'], capture_cmds=['send-long'])}
+        c.scan_options = dict(seconds=0, storage=storage, replace=False)
         c.job = dict(action='scan', status='running', message='')
         c._ensure_receiver = lambda: None
         sent, state = [], dict(mode=mode, pending=pending, sends=0)
@@ -144,12 +146,6 @@ class ConsoleScanTests(unittest.TestCase):
 
         def exchange(cmd, timeout=12, allow_cancel=False):
             sent.append(cmd)
-            if '--version' in cmd:
-                return 0, 'sg3000-stream 0.2 ABI 1\n'
-            if 'stream --help' in cmd:
-                return 0, '--save-pgm PATH\n'
-            if 'capture --help' in cmd:
-                return 0, 'sg3000-capture send-long FILE.pgm --to IP[:PORT]\n'
             if 'PENDING' in cmd:
                 if state['pending']:
                     return 0, f'PENDING /tmp/sg3000-scan/{NAME}.pgm 1049627  256         4100\n'
@@ -184,14 +180,15 @@ class ConsoleScanTests(unittest.TestCase):
     def test_scan_to_pc_writes_file_meta_and_frees_board(self):
         c, sent = self.make()
         msg = c._scan()
-        self.assertIn('整片扫描完成', msg)
+        self.assertIn('整张原图已传到电脑', msg)
         cmds = '\n'.join(sent)
         self.assertIn('--block-policy strict', cmds)
         self.assertIn('mount -t tmpfs -o size=3144640k,mode=0700 sg3000-scan /tmp/sg3000-scan', cmds)   # 3800000 KiB − 640 MiB
-        self.assertIn(f'--max-bytes {3 * 1024 ** 3 - 64 * 1024 ** 2} ', cmds)
+        self.assertIn(f'--max-bytes {3 * 1024 ** 3 - 256 * 1024 ** 2} ', cmds)    # 留 256 MiB 给检测结果文件
+        self.assertIn('--processor stats', cmds)                                       # 整张传电脑：录的时候不检测
         self.assertIn('--seconds 0 ', cmds)
         self.assertRegex(cmds, r"send-long '/tmp/sg3000-scan/glass-\d{8}-\d{6}\.pgm' --to 192\.168\.1\.10:8770 --rows 2000")
-        self.assertRegex(sent[-1], r"rm -f '/tmp/sg3000-scan/glass-")      # 传完才删板上文件
+        self.assertRegex(sent[-1], r"rm -f /tmp/sg3000-scan/glass-\d{8}-\d{6}\.pgm ")      # 传完才删板上文件
         name = c.scan['name']
         path = transport.SCAN_DIR / (name + '.pgm')
         self.assertEqual(path.read_bytes()[-256 * 4100:], self.img.tobytes())
@@ -207,22 +204,30 @@ class ConsoleScanTests(unittest.TestCase):
             c._scan()
         self.assertEqual(c.scan['phase'], 'pending')
         self.assertTrue(c.scan['board_path'].startswith('/tmp/sg3000-scan/glass-'))
-        self.assertFalse(any(s.startswith('rm -f \'/tmp/sg3000-scan/glass-') for s in sent))
+        self.assertFalse(any(f"rm -f /tmp/sg3000-scan/{c.scan['name']}.pgm" in s for s in sent))   # 板上原图没删
         self.assertFalse(list(transport.SCAN_DIR.glob('*.partial')))         # 电脑上的半截文件删了
         self.assertIsNone(c.scan_rx)
         msg = c._scan_fetch()
-        self.assertIn('整片扫描完成', msg)
+        self.assertIn('整张原图已传到电脑', msg)
         self.assertEqual(c.scan['phase'], 'done')
 
     def test_leftover_board_scan_blocks_new_recording(self):
         c, sent = self.make(pending=True)
         with self.assertRaises(RuntimeError) as ctx:
             c._scan()
-        self.assertIn('没传走', str(ctx.exception))
+        self.assertIn('上一片', str(ctx.exception))
         self.assertFalse(any('--save-pgm' in s for s in sent))
         self.assertEqual((c.scan['phase'], c.scan['name'], c.scan['height']), ('pending', NAME, 4100))
-        self.assertIn('已丢弃', c._scan_discard())
-        self.assertIn(f"rm -f '/tmp/sg3000-scan/{NAME}.pgm'", sent[-1])
+        self.assertIn('已删掉', c._scan_discard())
+        self.assertIn(f"rm -f /tmp/sg3000-scan/{NAME}.pgm /tmp/sg3000-scan/{NAME}-particles.bin", sent[-1])
+
+    def test_replace_deletes_previous_board_scan_then_records(self):
+        c, sent = self.make(pending=True)
+        c.scan_options['replace'] = True               # 页面上确认过「删掉上一片」
+        c._scan()
+        i = next(k for k, s in enumerate(sent) if f'rm -f /tmp/sg3000-scan/{NAME}.pgm' in s)
+        j = next(k for k, s in enumerate(sent) if '--save-pgm' in s)
+        self.assertLess(i, j)
 
     def test_limit_reached_is_reported(self):
         c, sent = self.make(mode='limit')
