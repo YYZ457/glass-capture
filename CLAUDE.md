@@ -1,53 +1,57 @@
-# CLAUDE.md —— 给 Claude Code 及所有 AI 助手的项目规则与本地交接
+# 给 AI 助手的项目规则
 
-玻璃微颗粒线扫检测：相机 JAI SW-WS2-CL16K-50M-SDE（SF6200-CL16K）→ SG3000 采集卡（PCIe）→ ZCU102（aarch64 Linux 5.15.19-xilinx-v2022.1）→ 电脑。
+玻璃微颗粒线扫检测：相机 JAI SW-WS2-CL16K → SG3000 采集卡（PCIe）→ ZCU102（aarch64 Linux 5.15.19-xilinx-v2022.1）→ 电脑。
 
 负责人是工科学生，C 基础一般：**解释要简短，用中文；改动要小、可验证。**
-**协作提醒**：负责人希望理解直接影响实拍与检测效果的核心架构/算法原理，保持课题主体性——做改动前先说清原理与取舍，不要把负责人变成纯测试员。
+负责人希望理解直接影响实拍与检测效果的核心原理，保持课题主体性：改动前先说清原理与取舍，不要把负责人变成纯测试员。
 
----
+## 先读
 
-## 先读（按顺序）
+1. `README.md`：全景和文档目录
+2. `docs/NEXT_STEPS.md`：现状、回实验室先做什么、待办、协作
+3. `ARCHITECTURE.md`：每个文件的职责和验证状态
+4. 按需：`docs/FIELD_NOTES.md`（实测数和坑）、`docs/BRINGUP.md`（操作）、`docs/interfaces/`（约定）、`docs/design/`（方案）、`docs/references/READING_GUIDE.md`（专利和论文导读）
 
-0. `docs/NEXT_STEPS.md` —— **最新现状（2026-12-01）、未上板的新改动、下一步任务与分支协作规则**
-1. `docs/OVERVIEW.md` —— 哪些已成黑箱、哪些是当前真正的攻关点
-2. `ARCHITECTURE.md` —— 全链路、依赖方向、每个文件的职责和实机验证状态
-3. `docs/BRINGUP.md` —— 上板操作步骤与中控台使用说明
-4. `docs/design/detection_plan.md` —— 检测方案（30 µm 颗粒、1 mm 玻璃、明/暗场、算力与里程碑）
-5. `docs/references/READING_GUIDE.md` —— 本地整理好的 10 篇 KLA/日立/Lasertec 专利与 5 篇光学/检测论文导读
-6. `docs/decisions/` —— 已定架构决策，不要推翻：D001 FPGA 不进数据通路；D002 原图出不了板子，只发候选；D003 不给二进制打补丁
+`docs/decisions/` 里已定的不要推翻：原图出不了板子，在板上检测（D002）；不给二进制打补丁（D003）；逐像素检测放 PL、候选处理放 ARM（D004，取代 D001 第 1、2 条）。
 
----
+## 硬规则
 
-## 硬规则（与 `GEMINI.md` 完全一致）
-
-- **不要猜寄存器，不要试写寄存器。** 所有地址在 `include/sg3000_regs.h`，每条标了可信度。驱动 `cam_serial=1` 默认关闭，不要改成默认打开。驱动和邮箱各有写白名单，不要放宽。
+- **不要猜寄存器，不要试写寄存器。** 所有地址在 `include/sg3000_regs.h`，每条标了可信度；新的逆向结论记到 `docs/vendor/reverse_engineering_*.md`，写明反汇编地址。驱动和邮箱各有写白名单，不要放宽。
+- **驱动参数 `cam_serial` 的默认值是关，不要改成默认开。** 中控台和开机自启在 insmod 时显式写 `cam_serial=1 dma_fast=1`。
 - **绝不向相机写 `UserSetSave`（`0x01600318`）或 `FFCUserSetSave`（`0x01102d08`）**，所有运行时参数断电自动恢复。
-- **不要修改二进制文件**（D003）。改了板上 C 代码就重新交叉编译并打包：`python tools/make_sd_bundle.py`。
+- **不要修改二进制文件**（D003）。改了板上 C 代码就重新编译打包：`python tools/make_sd_bundle.py`。
+- **不要替换板上的 `BOOT.BIN`。** PL 在 Linux 下在线加载。
 - **不要静默丢数据。** 队列满、候选截断、块号跳变都必须明确报错或打标志。
 - **错误约定**：成功返回 `0`，失败返回负 `errno`（见 `include/sg_err.h`）。
-- **板上程序既有输出文字不要破坏**：`host/console/transport.py` 和 `telemetry.py` 用正则解析 `DDRInitialStatus=`、`Saved complete Mono8 frame:`、`SGJSON {...}`、`SGFOCUS {...}`、`SAVED_PGM`、`SAVED_LAST` 等。
-- **串口命令必须是纯 ASCII**（`transport.py` 发给板子的 shell 命令不能含中文，单行 ≤ 1000 字节）。
+- **板上程序既有输出文字不要改**：`transport.py` 和 `telemetry.py` 用正则解析 `DDRInitialStatus=`、`Saved complete Mono8 frame:`、`SGJSON {...}`、`SGSCAN {...}`、`SGPL {...}`、`SGFOCUS {...}`、`SAVED_PGM`、`SAVED_LAST` 等。
+- **串口命令必须是纯 ASCII**，单行 ≤ 1000 字节（含 `setsid` 包装）。
 - **`legacy/` 只读**，仅作迁移参照。
-- **卡参数写白名单**在 `sg_mbx_write_allowed()`（`board/capture/sg_mailbox.c`）与中控台 `CARD_SET_RANGES`（`host/console/transport.py`）两处必须一致；`DeviceReboot`、`ManualFPGAReload` 永不加入。
-- **卡邮箱两种读**：寄存器用 `sg_mbx_read`（严格检查）；卡存储（URL / XML）用 `sg_mbx_read_block`。
-- **驱动白名单改动**必须跑 `driver_whitelist_test`。
-- **检测算法 C 和 Python 两份必须一致**：`board/processing/sg_candidates.c` ↔ `host/detect/candidates.py`。
+- **卡参数写白名单**在 `sg_mbx_write_allowed()`（`board/capture/sg_mailbox.c`）与 `CARD_SET_RANGES`（`host/console/transport.py`）两处必须一致。加新参数前先在 `docs/vendor/card_xml/` 查值域，只加需要的那一个；`DeviceReboot`、`ManualFPGAReload` 永不加入。
+- **卡邮箱两种读**：寄存器用 `sg_mbx_read`（严格检查）；卡存储（URL / XML）用 `sg_mbx_read_block`。不要把严格检查放宽到寄存器读上。
+- **驱动白名单改动**必须跑 `driver_whitelist_test`（`make -C board test`）。
+- **C 和 Python 两份算法必须一致**，改一边就改另一边：`sg_candidates.c` ↔ `candidates.py`、`sg_linedet.c` ↔ `linedet.py`、`sg_glass.c` ↔ `glass_roi.py`、`sg_calib.c` ↔ `calib.py`。
 - **板上程序静态链接**，不依赖动态库或域名解析。
 
----
+## 文档怎么维护
 
-## 本机环境与验证命令（Windows）
+- 一件事只在一处写，别处放链接：现状和待办 → NEXT_STEPS；文件职责和状态 → ARCHITECTURE；实测数和坑 → FIELD_NOTES；操作步骤 → BRINGUP；接口 → `docs/interfaces/`。
+- **改写，不追加。** 做完的从待办里删掉，过时的直接换成现在的说法；过程和旧版本在 git 历史里，不留在文档里。
+- 没上板的明确写"未上板"，实测数带日期。
 
-- 本仓库根路径：`C:\Users\YANYZ\Desktop\glass-capture\glass-capture`
-- 本机安装有 Xilinx Vitis 2022.1 的 ARM64 交叉编译器（可用于交叉编译板上静态程序与语法检查）：
-  - `D:\Xilinx\Vitis\2022.1\gnu\aarch64\nt\aarch64-linux\bin\aarch64-linux-gnu-gcc.exe`
-  - `D:\Xilinx\Vitis\2022.1\gnu\aarch64\nt\aarch64-linux\bin\aarch64-linux-gnu-strip.exe`
-- 本机无宿主 x86 `gcc`（且 WSL 服务未启用），因此 `host/tests/test_board_sim.py` 会自动 skip，Linux 下需补跑 `make -C board test`。
-- 改完必跑的本机检查：
-  ```powershell
-  node --check host/console/web/app.js
-  python -m pytest -q host/tests/test_console.py host/tests/test_candidates_ref.py host/tests/test_audit_transport.py
-  ```
-- `host/tests` 里 `defects` / `frames` / `offline_frames` 需要仓库外的 `sample_output_16k/` 与 DLL，缺失属已知情况；`test_detect_study.py` 在 Windows 下运行建议设 `PYTHONIOENCODING=utf-8`。
-- 改了板上 C 代码：用上述 ARM64 GCC 做全量 `-std=c11 -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -fsyntax-only` 检查并重新编译更新 `dist/glass-capture/`，同时更新 `ARCHITECTURE.md` 状态列。
+## 改完必跑（Windows）
+
+```powershell
+node --check host/console/web/app.js; node --check host/console/web/scan.js
+```
+```powershell
+python -X utf8 -m pytest -q host/tests/test_console.py host/tests/test_candidates_ref.py host/tests/test_audit_transport.py host/tests/test_scan.py host/tests/test_net_live.py host/tests/test_scan_board_c.py host/tests/test_plproc_c.py
+```
+
+改了板上 C 代码，另外：
+- 用 ARM64 gcc（`D:\Xilinx\Vitis\2022.1\gnu\aarch64\nt\aarch64-linux\bin\`）对全部源文件做 `-std=c11 -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -fsyntax-only` 检查；
+- 重新打包 `dist/`：把上面的目录和 `D:\Xilinx\Vitis\2022.1\gnuwin\bin`（make）加进 PATH 再跑 `tools/make_sd_bundle.py`；
+- 更新 `ARCHITECTURE.md` 的状态。
+
+已知情况：
+- `defects` / `frames` / `offline_frames` 几组测试要仓库外的 `sample_output_16k/` 和 DLL，没有会报错。
+- `test_board_sim.py` 和 `make -C board test` 只能在 Linux 上跑（本机没有 WSL）。本机用 Vitis HLS 自带的 MinGW gcc 编板上 C 来测，没有它对应的测试会跳过。
